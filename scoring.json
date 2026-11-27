@@ -1,0 +1,18 @@
+{
+  "version": "0.1",
+  "note": "Settings from the e-Trust v0.1 scoring method. To be calibrated in the back-test.",
+  "maturity": [
+    {"score":0,"label":"Absent","meaning":"No control, or no evidence of one"},
+    {"score":1,"label":"Informal","meaning":"Exists, but undocumented or inconsistent"},
+    {"score":2,"label":"Defined","meaning":"Documented and in operation"},
+    {"score":3,"label":"Assured","meaning":"Defined, and independently tested or audited"}
+  ],
+  "evidence": [
+    {"id":"self","label":"Self-declared on the form","factor":0.60},
+    {"id":"document","label":"Supported by a document","factor":0.85},
+    {"id":"assured","label":"Independently assured (ISO 42001, SOC 2, external test)","factor":1.00}
+  ],
+  "defaultEvidence": "document",
+  "thresholds": {"green":75,"amber":50},
+  "criticalRule": "Any critical control scored 0 makes its area Red."
+}
