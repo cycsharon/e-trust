@@ -98,21 +98,30 @@ export function toPassages(doc, docIndex = 0) {
   const boiler = boilerplate(doc);
   for (const page of doc.pages) {
     // split the page around repeated headers, footers and banners
+    // cut points: repeated boilerplate, and paragraph breaks (a vertical gap
+    // clearly larger than normal line spacing)
     const cuts = page.items.filter(it => boiler.has(it.s.trim())).map(it => [it.start, it.end]);
-    const sentences = [];
+    for (let i = 1; i < page.items.length; i++) {
+      const a = page.items[i - 1], b = page.items[i];
+      if (b.y - a.y > a.h * 1.5) cuts.push([b.start, b.start]);
+    }
+    cuts.sort((x, y) => x[0] - y[0]);
     let from = 0;
     for (const [a, b] of [...cuts, [page.text.length, page.text.length]]) {
-      if (a > from) for (const s of splitSentences(page.text.slice(from, a))) sentences.push({ start: s.start + from, end: s.end + from });
+      if (a > from) paragraph(from, a);
       from = Math.max(from, b);
     }
-    let buf = null;
-    for (const s of sentences) {
-      if (!buf) buf = { start: s.start, end: s.end };
-      else buf.end = s.end;
-      const words = page.text.slice(buf.start, buf.end).split(/\s+/).length;
-      if (words >= 30) { push(buf); buf = null; }
+    // one passage per paragraph; long paragraphs are split at sentence ends
+    function paragraph(a, b) {
+      const sentences = splitSentences(page.text.slice(a, b)).map(s => ({ start: s.start + a, end: s.end + a }));
+      let buf = null;
+      for (const s of sentences) {
+        if (!buf) buf = { start: s.start, end: s.end };
+        else buf.end = s.end;
+        if (page.text.slice(buf.start, buf.end).split(/\s+/).length >= 45) { push(buf); buf = null; }
+      }
+      if (buf) push(buf);
     }
-    if (buf) push(buf);
     function push(b) {
       const text = page.text.slice(b.start, b.end).trim();
       if (text.split(/\s+/).length < 4) return;
@@ -126,13 +135,15 @@ export function toPassages(doc, docIndex = 0) {
 // not evidence. It is left out of passages but stays visible on the page.
 function boilerplate(doc) {
   const set = new Set();
-  if (doc.pages.length < 3) return set;
+  if (doc.pages.length < 2) return set;
   const count = new Map();
   for (const p of doc.pages) {
     for (const s of new Set(p.items.map(it => it.s.trim()).filter(s => s.length > 3))) count.set(s, (count.get(s) || 0) + 1);
   }
-  const min = Math.max(3, Math.ceil(doc.pages.length * 0.6));
+  const min = Math.max(2, Math.ceil(doc.pages.length * 0.6));
   for (const [s, n] of count) if (n >= min) set.add(s);
+  // page numbers such as "Page 3" or "3/8"
+  for (const p of doc.pages) for (const it of p.items) if (/^(page\s*)?\d+(\s*(of|\/)\s*\d+)?$/i.test(it.s.trim())) set.add(it.s.trim());
   return set;
 }
 

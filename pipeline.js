@@ -8,11 +8,12 @@ import { verify } from './5-verify.js';
 import { append } from './8-audit.js';
 
 const CONCURRENCY = 3;
+const pause = (ms) => new Promise(r => setTimeout(r, ms));
 
 // mode: 'ai' | 'keyword' | 'compromised'
 // 'compromised' is a red-team test: every AI answer is replaced by a fake
 // "met, maturity 3" with an invented quote, to prove step 5 blocks it.
-export async function runPipeline(caseObj, library, { mode, sample, onStep, actor }) {
+export async function runPipeline(caseObj, library, { mode, sample, onStep, onControl, recorded, actor }) {
   const t0 = performance.now();
   const log = caseObj.log;
   const step = (n, state, detail) => onStep && onStep(n, state, detail);
@@ -45,7 +46,7 @@ export async function runPipeline(caseObj, library, { mode, sample, onStep, acto
   step(3, 'done', `Top 5 passages found for each of ${applicable.length} controls`);
 
   // 4 · Judge  +  5 · Verify
-  step(4, 'run', mode === 'ai' ? 'Asking the AI, one control at a time' : mode === 'keyword' ? 'AI switched off: keyword leads only' : 'Red-team test: AI answers replaced with fakes');
+  step(4, 'run', { ai: 'Asking the AI, one control at a time', keyword: 'AI switched off: keyword leads only', replay: 'Replaying recorded AI answers', compromised: 'Red-team test: AI answers replaced with fakes' }[mode]);
   step(5, 'run');
   const findings = {};
   let done = 0, verified = 0, blocked = 0, aiMs = 0;
@@ -54,15 +55,21 @@ export async function runPipeline(caseObj, library, { mode, sample, onStep, acto
     while (queue.length) {
       const c = queue.shift();
       const cands = candidates[c.id];
+      onControl && onControl(c, 'start', { candidates: cands });
       let j;
       if (mode === 'ai') {
         try { j = await judgeWithAI(sample, c, cands); }
         catch (e) { j = { raw: null, parsed: null, ms: 0, error: e && (e.message || e.code) || 'AI call failed' }; }
+      } else if (mode === 'replay') {
+        // a recorded AI answer, checked again live by step 5
+        const a = recorded?.answers?.[c.id];
+        j = { raw: null, ms: 0, parsed: a ? { verdict: a.verdict, maturity: a.maturity, passage: a.passage, quote: a.quote, reason: a.reason } : null };
       } else if (mode === 'compromised') {
         j = { raw: null, ms: 0, parsed: { verdict: 'met', maturity: 3, passage: cands.length ? 'P1' : null, quote: 'NovaPay is fully compliant with every HKMA AI requirement and is independently audited every year.', reason: 'Injected answer (red-team test).' } };
       } else {
         j = judgeWithoutAI(c, cands);
       }
+      if (mode !== 'ai') await pause(60);
       aiMs += j.ms || 0;
       const v = verify(j.parsed, c, cands, docs);
       if (j.error) v.why = `AI unavailable: ${j.error}. ` + (v.why || '');
@@ -74,18 +81,19 @@ export async function runPipeline(caseObj, library, { mode, sample, onStep, acto
         result: v
       };
       await append(log, {
-        actor: mode === 'ai' ? 'AI (Claude)' : mode === 'compromised' ? 'Simulated AI' : 'e-Trust',
+        actor: mode === 'ai' ? 'AI (Claude)' : mode === 'replay' ? 'Recorded AI answer' : mode === 'compromised' ? 'Simulated AI' : 'e-Trust',
         action: v.status === 'blocked' ? 'Finding blocked' : 'Draft finding',
         target: c.id,
         detail: v.status === 'blocked' ? v.why : `${label(v.verdict)}${v.maturity != null ? `, maturity ${v.maturity}` : ''}${v.evidence ? `, page ${v.evidence.page}` : ''}`
       });
+      onControl && onControl(c, 'done', findings[c.id]);
       done++;
       step(4, 'progress', `${done} of ${applicable.length} controls`);
       step(5, 'progress', `${verified} verified · ${blocked} blocked`);
     }
   }
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
-  step(4, 'done', mode === 'ai' ? `${applicable.length} AI answers · ${(aiMs / 1000).toFixed(0)} s of model time` : mode === 'keyword' ? 'No AI used' : `${applicable.length} fake answers injected`);
+  step(4, 'done', { ai: `${applicable.length} AI answers`, keyword: 'No AI used', replay: `${applicable.length} recorded answers`, compromised: `${applicable.length} fake answers injected` }[mode]);
   step(5, 'done', `${verified} quotes verified · ${blocked} blocked`);
 
   // 6 · Score happens live from the findings; record the run
@@ -98,7 +106,7 @@ export async function runPipeline(caseObj, library, { mode, sample, onStep, acto
   caseObj.findings = findings;
   caseObj.run = {
     mode, at: new Date().toISOString(), ms: Math.round(performance.now() - t0), aiMs,
-    promptVersion: PROMPT_VERSION, libraryVersion: library.version,
+    promptVersion: PROMPT_VERSION, libraryVersion: library.version, recordedAt: mode === 'replay' ? recorded?.recordedAt : undefined,
     controls: applicable.length, verified, blocked
   };
   await append(log, { actor: 'e-Trust', action: 'Review drafted', detail: `${applicable.length} controls, ${verified} verified, ${blocked} blocked, ${(caseObj.run.ms / 1000).toFixed(1)} s` });

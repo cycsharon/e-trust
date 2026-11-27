@@ -1,76 +1,92 @@
-// The screens. This file draws the interface and connects buttons to the
-// pipeline steps in the numbered files. It makes no decisions about evidence.
-import { parsePdfFile, parseTextFile } from './1-parse.js';
+// The screens of the guided review. This file draws the interface and
+// connects it to the numbered pipeline files. It makes no decisions about evidence.
+import { parsePdfFile, parseTextFile, toPassages } from './1-parse.js';
+import { protect, maskText } from './2-protect.js';
 import { runPipeline, label } from './pipeline.js';
 import { buildPrompt, PROMPT_VERSION } from './4-judge.js';
 import { scoreCase } from './6-score.js';
 import { effective, decide, undoDecision, progress, agreement, followUps, signOff } from './7-review.js';
 import { append, verifyChain } from './8-audit.js';
-import { maskText } from './2-protect.js';
-import { initStore, saveCase, loadSaved, listSaved, deleteSaved } from './store.js';
+import { initStore, saveCase, listSaved, deleteSaved } from './store.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtDate = (iso) => iso ? new Date(iso).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '–';
 const fmtDay = (iso) => iso ? new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '–';
-const mins = (ms) => ms == null ? '–' : ms < 60000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60000)} min`;
+const dur = (ms) => ms == null ? '–' : ms < 60000 ? `${Math.max(1, Math.round(ms / 1000))} sec` : `${Math.round(ms / 60000)} min`;
 const pct = (x) => x == null ? '–' : `${Math.round(x * 100)}%`;
+const wait = (ms) => new Promise(r => setTimeout(r, ms));
 
-const app = {
-  library: null, scoring: null, examples: [],
-  cases: new Map(), sample: null, aiOn: false, store: { remote: false, local: false },
-  analyst: 'Analyst', running: {}, sel: {}, viewer: {}, lastInteract: Date.now(), newFiles: []
-};
-
-const STEP_INFO = [
-  { n: 1, name: 'Parse', file: '1-parse.js', what: 'Text is read page by page; every passage keeps its file, page and position.' },
-  { n: 2, name: 'Protect', file: '2-protect.js', what: 'Personal data is masked. Text that gives orders to an AI, or is hidden from people, is quarantined.' },
-  { n: 3, name: 'Find', file: '3-search.js', what: 'For each control, BM25 keyword search picks the five most relevant passages.' },
+const STEPS = [
+  { key: 'choose', name: 'Choose a vendor' },
+  { key: 'read', name: 'Read & protect' },
+  { key: 'draft', name: 'AI drafts', ai: true },
+  { key: 'check', name: 'Code checks' },
+  { key: 'decide', name: 'You decide' },
+  { key: 'signoff', name: 'Sign off' }
+];
+const PIPE = [
+  { n: 1, name: 'Parse', file: '1-parse.js', what: 'Reads every page. Each passage keeps its file, page and position.' },
+  { n: 2, name: 'Protect', file: '2-protect.js', what: 'Masks personal data. Quarantines text that gives orders to an AI or is hidden from people.' },
+  { n: 3, name: 'Find', file: '3-search.js', what: 'BM25 keyword search picks the five most relevant passages for each control.' },
   { n: 4, name: 'Judge', file: '4-judge.js', what: 'The AI rates one control at a time and copies one supporting sentence, in a fixed format.', ai: true },
-  { n: 5, name: 'Verify', file: '5-verify.js', what: 'Code checks the answer’s format and that the quote is on that page, word for word. If not, the finding is blocked.' },
-  { n: 6, name: 'Score', file: '6-score.js', what: 'The bank’s rubric gives each area Red, Amber or Green. Fixed rules, no black box.' },
-  { n: 7, name: 'Approve', file: '7-review.js', what: 'The analyst accepts or overrides every finding. Nothing reaches the memo without a person.' },
+  { n: 5, name: 'Verify', file: '5-verify.js', what: 'Checks the quote is on that page, word for word. If not, the finding is blocked.' },
+  { n: 6, name: 'Score', file: '6-score.js', what: 'The bank’s rubric turns maturity and evidence into Red, Amber or Green per area.' },
+  { n: 7, name: 'Approve', file: '7-review.js', what: 'The analyst accepts or overrides every finding.' },
   { n: 8, name: 'Audit log', file: '8-audit.js', what: 'Every action is chained with SHA-256, so any later change is detected.' }
 ];
+
+const app = {
+  library: null, scoring: null, examples: [], exDocs: {}, exRecorded: {},
+  cases: new Map(), sample: null, aiOn: false, store: { remote: false },
+  analyst: '', running: {}, sel: {}, viewer: {}, listFilter: 'all', lastInteract: Date.now(),
+  pick: null, files: []
+};
 
 // ---------- start-up ----------
 init();
 
 async function init() {
-  try { app.analyst = localStorage.getItem('etrust.analyst') || 'Analyst'; } catch {}
+  try { app.analyst = localStorage.getItem('etrust.analyst') || ''; } catch {}
   [app.library, app.scoring, app.examples] = await Promise.all([
     fetchJson('controls.json'), fetchJson('scoring.json'), fetchJson('examples.json')
   ]);
+  await Promise.all(app.examples.filter(m => m.bundled !== false).map(async (m) => {
+    try {
+      const d = await fetchJson(`${m.id}-doc.json`);
+      d.label = m.docLabel; d.note = m.docNote; d.source = m.source;
+      for (const p of d.pages) p.image = `${m.id}-${p.image}`;
+      app.exDocs[m.id] = d;
+    } catch { /* not bundled in this copy */ }
+    if (m.recorded) { try { const r = await fetch(`${m.id}-ai-answers.json`); if (r.ok) app.exRecorded[m.id] = await r.json(); } catch {} }
+  }));
   app.store = await initStore();
-  $('#store-status').textContent = app.store.remote ? 'Saving to your claude.ai workspace' : 'Saving in this browser';
-  for (const meta of app.examples) {
-    try { app.cases.set(meta.id, await loadExample(meta)); } catch { /* example not bundled in this copy */ }
+  for (const c of await listSaved()) {
+    if (c.exampleId) { const d = app.exDocs[c.exampleId]; if (!d) continue; c.docs = [d]; }
+    if (!c.docs || !c.docs.length) continue;
+    app.cases.set(c.id, c);
   }
-  for (const saved of await listSaved()) {
-    if (!app.cases.has(saved.id) && saved.docs) app.cases.set(saved.id, saved);
-  }
-  drawAnalyst();
   window.addEventListener('hashchange', route);
   ['pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, () => app.lastInteract = Date.now(), { passive: true }));
   document.addEventListener('keydown', onKey);
-  setInterval(tickReviewClock, 1000);
+  $$('[data-drawer]').forEach(b => b.onclick = () => openDrawer(b.dataset.drawer));
+  setInterval(tickClock, 1000);
   route();
   detectAI();
 }
 
 async function detectAI() {
-  const el = $('#ai-status');
   try {
     if (window.claude && typeof window.claude.use === 'function') {
-      app.sample = await Promise.race([window.claude.use('sample'), new Promise(r => setTimeout(() => r(null), 10000))]);
+      app.sample = await Promise.race([window.claude.use('sample'), wait(10000).then(() => null)]);
     }
   } catch { app.sample = null; }
   app.aiOn = typeof app.sample === 'function';
-  el.className = 'ai-status ' + (app.aiOn ? 'on' : 'off');
-  el.textContent = app.aiOn ? 'AI step: Claude' : 'AI step off · keyword mode';
-  el.title = app.aiOn ? 'Step 4 uses Claude through claude.ai. Every other step runs in this browser.' : 'No AI is connected here. Reviews run in keyword-only mode: e-Trust finds the passages and the analyst judges each control.';
-  if (location.hash === '#new' || /^#c-[a-z0-9]+$/.test(location.hash)) route();
+  const el = $('#ai-pill');
+  el.className = 'ai-pill ' + (app.aiOn ? 'on' : 'off');
+  el.textContent = app.aiOn ? 'AI step connected' : 'AI step not connected';
+  if (/-draft$/.test(location.hash)) route();
 }
 
 async function fetchJson(url) {
@@ -79,537 +95,465 @@ async function fetchJson(url) {
   return r.json();
 }
 
-async function loadExample(meta) {
-  const doc = await fetchJson(`${meta.id}-doc.json`);
-  doc.label = meta.docLabel; doc.note = meta.docNote; doc.source = meta.source;
-  for (const p of doc.pages) p.image = `${meta.id}-${p.image}`;
-  let c = {
-    id: meta.id, ref: meta.ref, example: true, vendor: meta.vendor, service: meta.service, type: meta.type,
-    usesAgents: meta.usesAgents, docs: [doc], log: [], status: 'new', createdAt: '2026-11-27T12:00:00.000Z'
-  };
-  const saved = await loadSaved(meta.id);
-  if (saved) return { ...c, ...saved, docs: [doc], example: true };
-  try {
-    const r = await fetch(`${meta.id}-run.json`);
-    if (r.ok) { const run = await r.json(); c = { ...c, ...run, docs: [doc], example: true }; }
-  } catch {}
-  return c;
-}
-
 // ---------- routing ----------
 function route() {
-  const h = location.hash.replace(/^#/, '') || 'cases';
-  const m = /^c-([a-z0-9]+)(?:-(review|memo|log))?$/.exec(h);
-  $$('.rail a').forEach(a => a.classList.toggle('on', a.dataset.nav === h || (m && a.dataset.nav === 'cases')));
+  const h = location.hash.replace(/^#/, '') || 'start';
+  const m = /^r-([a-z0-9]+)-(read|draft|check|decide|signoff)$/.exec(h);
   const view = $('#view');
+  closeDrawer();
   if (m) {
     const c = app.cases.get(m[1]);
-    if (!c) { view.innerHTML = `<div class="page"><p class="empty">This case is not on this device. <a href="#cases">Back to cases</a></p></div>`; return; }
-    drawCase(c, m[2] || 'overview');
-  } else if (h === 'new') drawNew();
-  else if (h === 'library') drawLibrary();
-  else if (h === 'results') drawResults();
-  else if (h === 'how') drawHow();
-  else drawCases();
-  view.scrollTop = 0;
+    if (!c) { location.hash = '#choose'; return; }
+    const idx = STEPS.findIndex(s => s.key === m[2]);
+    if (idx > (c.stage ?? 1)) { location.hash = `#r-${c.id}-${STEPS[c.stage ?? 1].key}`; return; }
+    drawStepper(c, idx);
+    chip(c);
+    ({ read: drawRead, draft: drawDraft, check: drawCheck, decide: drawDecide, signoff: drawSignoff })[m[2]](c);
+  } else if (h === 'choose') {
+    drawStepper(null, 0); chip(null); drawChoose();
+  } else {
+    $('#stepper').hidden = true; $('#actions').hidden = true; chip(null); drawWelcome();
+  }
+  window.scrollTo(0, 0);
   view.focus({ preventScroll: true });
 }
 
-// ---------- helpers ----------
-function findingsFor(c) {
-  const out = {};
-  for (const ctl of app.library.controls) out[ctl.id] = effective(c, ctl, app.scoring);
-  return out;
+function drawStepper(c, now) {
+  const el = $('#stepper'); el.hidden = false;
+  const reached = c ? (c.stage ?? 1) : 0;
+  el.innerHTML = `<ol>${STEPS.map((s, i) => {
+    const cls = [i < now || (c && i <= reached && i !== now) ? 'done' : '', i === now ? 'now' : '', s.ai ? 'ai' : ''].join(' ');
+    const href = i === 0 ? '#choose' : c && i <= reached ? `#r-${c.id}-${s.key}` : null;
+    const inner = `<span class="n">${i < now || (c && i <= reached && i !== now) ? '✓' : i + 1}</span><span class="t">${s.name}</span>`;
+    return `<li class="${cls}">${href && i !== now ? `<a href="${href}">${inner}</a>` : `<span class="s" ${i === now ? 'aria-current="step"' : ''}>${inner}</span>`}</li>`;
+  }).join('')}</ol>`;
 }
-function scoreOf(c) { return scoreCase(app.library, app.scoring, findingsFor(c)); }
-function strip(c) {
-  if (!c.findings) return `<span class="strip" aria-label="Not run">${app.library.domains.map(() => '<i></i>').join('')}</span>`;
-  const s = scoreOf(c);
-  return `<span class="strip" aria-label="${s.areas.map(a => `${a.name}: ${a.rating}`).join(', ')}">${s.areas.map(a => `<i class="${a.rating}" title="${esc(a.name)}: ${a.value ?? '–'} (${ratingWord(a.rating)})"></i>`).join('')}</span>`;
+
+function chip(c) {
+  const el = $('#case-chip');
+  if (!c) { el.hidden = true; return; }
+  el.hidden = false;
+  el.innerHTML = `Reviewing <b>${esc(c.vendor)}</b>`;
 }
-function ratingWord(r) { return { green: 'Green', amber: 'Amber', red: 'Red', pending: 'Pending' }[r] || r; }
-function statusOf(c) {
-  if (app.running[c.id]) return { key: 'running', text: 'Drafting' };
-  if (c.status === 'signed_off') return { key: 'signed', text: 'Signed off' };
-  if (!c.findings) return { key: 'new', text: 'Not started' };
-  const p = progress(c, app.library);
-  return { key: 'review', text: p.decided ? `In review · ${p.decided}/${p.total}` : 'Awaiting analyst' };
+
+function actions({ back, hint, next, nextLabel, nextDisabled, extra }) {
+  const el = $('#actions'); el.hidden = false;
+  el.innerHTML = `<div class="in">
+    ${back ? `<a class="btn ghost" href="${back}">← Back</a>` : ''}
+    <p class="hint">${hint || ''}</p>${extra || ''}
+    ${next ? `<button class="btn go" id="next" ${nextDisabled ? 'disabled' : ''}>${nextLabel} →</button>` : ''}</div>`;
+  if (next) $('#next').onclick = next;
 }
+
+function advance(c, key) {
+  const idx = STEPS.findIndex(s => s.key === key);
+  c.stage = Math.max(c.stage ?? 1, idx);
+  saveCase(c);
+  location.hash = `#r-${c.id}-${key}`;
+}
+
+// ---------- small UI helpers ----------
 function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('show');
   clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2600);
 }
-function dialog(html, bind) {
+function dialog(html, bind, cls = '') {
   const d = $('#dialog');
-  d.innerHTML = `<div class="card" role="dialog" aria-modal="true">${html}</div>`;
+  d.innerHTML = `<div class="cardd ${cls}" role="dialog" aria-modal="true">${html}</div>`;
   d.hidden = false;
   const close = () => { d.hidden = true; d.innerHTML = ''; };
   d.onclick = (e) => { if (e.target === d) close(); };
   $$('[data-close]', d).forEach(b => b.onclick = close);
   bind && bind(d, close);
-  const first = $('input,textarea,button.primary', d); first && first.focus();
+  const first = $('input,textarea,.btn.go', d); first && first.focus();
 }
 async function copyText(text, what) {
   try { await navigator.clipboard.writeText(text); toast(`${what} copied`); }
   catch {
-    dialog(`<h2>Copy ${esc(what.toLowerCase())}</h2><p class="muted small">Your browser blocked copying. Select the text below and copy it.</p><textarea rows="10" readonly>${esc(text)}</textarea><div class="acts"><button class="btn" data-close>Close</button></div>`,
+    dialog(`<h2>Copy ${esc(what.toLowerCase())}</h2><p class="muted">Copying is blocked here. Select the text and copy it.</p><textarea rows="12" readonly>${esc(text)}</textarea><div class="acts"><button class="btn" data-close>Close</button></div>`,
       (d) => { const ta = $('textarea', d); ta.focus(); ta.select(); });
   }
 }
-function drawAnalyst() {
-  const b = $('#analyst'); b.textContent = app.analyst;
-  b.onclick = () => dialog(`<h2>Who is reviewing?</h2><label class="f">Your name, as it should appear in the audit log<input type="text" id="an" value="${esc(app.analyst)}" maxlength="60"></label><div class="acts"><button class="btn" data-close>Cancel</button><button class="btn primary" id="an-save">Save</button></div>`,
-    (d, close) => { $('#an-save', d).onclick = () => { const v = $('#an', d).value.trim(); if (v) { app.analyst = v; try { localStorage.setItem('etrust.analyst', v); } catch {} drawAnalyst(); } close(); }; });
+const ICON_INFO = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="currentColor" opacity=".15"/><path d="M12 10.5v6M12 7.2v.1" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>`;
+const why = (html) => `<div class="why">${ICON_INFO}<p>${html}</p></div>`;
+const ratingWord = (r) => ({ green: 'Green', amber: 'Amber', red: 'Red', pending: 'Pending' }[r] || r);
+const findingsFor = (c) => { const o = {}; for (const ctl of app.library.controls) o[ctl.id] = effective(c, ctl, app.scoring); return o; };
+const scoreOf = (c) => scoreCase(app.library, app.scoring, findingsFor(c));
+const docName = (c, i) => esc(c.docs[i]?.label || c.docs[i]?.name || 'Document');
+
+// ---------- Welcome ----------
+function drawWelcome() {
+  $('#view').innerHTML = `
+  <section class="hero"><div class="in">
+    <h1>Is this vendor’s AI safe enough for our bank?</h1>
+    <p class="sub">e-Trust answers that question the way an examiner would: control by control, with the exact sentence and page that prove each answer, and a person who signs it off.</p>
+    <div class="ctas"><a class="btn mark" href="#choose">Start the guided demo</a><button class="btn ghostw" type="button" data-drawer="how">See how it works</button></div>
+    <div class="desk" id="deskdemo">
+      <button class="replay" type="button" id="replay">Play again</button>
+      <div class="sheet-demo"><div class="hd"><span>Lumen Credit Analytics Ltd</span><span>AI Governance Statement</span></div>
+        <h4>2. Data and privacy</h4>
+        <p>Each model has a data sheet that lists the personal data it uses and the purpose for which it is used.</p>
+        <p>Names and HKID numbers are removed before data reaches our models, and customer identifiers are replaced with random tokens.</p>
+        <p><span class="mk">We never use a client bank’s data to train models for any other client.</span> Our AI providers are contractually barred from training on client data.</p>
+        <p>Client input data is deleted 90 days after each scoring batch is completed.</p></div>
+      <div class="wire"></div>
+      <div class="find-demo">
+        <span class="id">DAT-03, critical control</span>
+        <b style="font-size:17px">AI providers barred from training on client data</b>
+        <div><span class="pill met">Met</span></div>
+        <div class="q">“We never use a client bank’s data to train models for any other client.”</div>
+        <div class="ok">✓ Quote found on page 1, word for word</div>
+        <div class="who">Decided by the analyst, not the AI</div>
+        <div class="stamp"><div><span class="w">e-Trust</span><br>REVIEWED<br>& SIGNED</div></div>
+      </div>
+    </div></div></section>
+  <section class="band"><div class="in">
+    <h2>Why banks need this now</h2>
+    <div class="facts">
+      <div class="card"><span class="big">33</span><b>Hong Kong controls</b><p class="muted">One library drawn from HKMA, SFC, PCPD and ISO/IEC 42001 sources, each written as a testable statement.</p></div>
+      <div class="card"><span class="big">~40 h</span><b>Of reading per vendor today</b><p class="muted">A risk officer works through policies, contracts and test reports by hand. Team estimate, to be measured in a pilot.</p></div>
+      <div class="card"><span class="big">0</span><b>Unchecked AI answers</b><p class="muted">The AI’s answer is never shown unless code finds its quote on the page. A person decides every finding.</p></div>
+    </div></div></section>
+  <section class="band" style="padding-top:0"><div class="in">
+    <h2>A review in six steps</h2>
+    <div class="track">
+      <div class="st"><span class="k">1</span><h3>Choose a vendor</h3><p>Pick a sample firm or upload a vendor’s own documents.</p></div>
+      <div class="st"><span class="k">2</span><h3>Read & protect</h3><p>Pages are read, personal data is masked and hidden instructions are quarantined.</p></div>
+      <div class="st ai"><span class="k">3</span><h3>AI drafts</h3><p>For each control, the AI reads five passages and drafts a verdict with one quote.</p></div>
+      <div class="st"><span class="k">4</span><h3>Code checks</h3><p>Any quote that is not on the page, word for word, is blocked.</p></div>
+      <div class="st"><span class="k">5</span><h3>You decide</h3><p>Look at the highlighted page, then accept or override each finding.</p></div>
+      <div class="st"><span class="k">6</span><h3>Sign off</h3><p>A one-page AI risk memo with ratings, questions for the vendor and a tamper-proof log.</p></div>
+    </div></div></section>
+  <section class="band" style="padding-top:0"><div class="in">
+    <div class="cando">
+      <div class="card pad y"><h2>The AI may</h2><ul><li>Read five short passages for one control at a time</li><li>Draft a verdict and copy one supporting sentence</li><li>Answer only in a fixed format anyone can inspect</li></ul></div>
+      <div class="card pad n"><h2>The AI may not</h2><ul><li>See personal data, the whole document, or quarantined text</li><li>Show you a quote that is not on the page</li><li>Decide a finding or sign the memo</li></ul></div>
+    </div></div></section>
+  <section class="band final"><div class="in">
+    <h2>Try it with a sample vendor</h2>
+    <p>Three fictional vendors, three different stories: a strong policy, a vague sales brochure, and a document that tries to trick the AI.</p>
+    <a class="btn mark" href="#choose">Start the guided demo</a></div></section>`;
+  $$('#view [data-drawer]').forEach(b => b.onclick = () => openDrawer(b.dataset.drawer));
+  const replay = () => { const d = $('#deskdemo'); const html = d.innerHTML; d.innerHTML = ''; void d.offsetWidth; d.innerHTML = html; $('#replay').onclick = replay; };
+  $('#replay').onclick = replay;
 }
 
-// ---------- Cases ----------
-function drawCases() {
-  const cases = [...app.cases.values()].sort((a, b) => (b.savedAt || b.createdAt || '').localeCompare(a.savedAt || a.createdAt || ''));
-  const open = cases.filter(c => c.status !== 'signed_off').length;
-  const awaiting = cases.filter(c => c.findings && c.status !== 'signed_off').length;
-  const signed = cases.filter(c => c.status === 'signed_off').length;
-  const blocked = cases.reduce((n, c) => n + (c.run?.blocked || 0), 0);
-  $('#view').innerHTML = `<div class="page">
-    <div class="head"><div class="grow"><h1>Vendor AI reviews</h1>
-      <p>Each case checks one firm’s AI against the ${app.library.controls.length} controls of rule library v${esc(app.library.version)}. e-Trust drafts the findings; an analyst decides every one.</p></div>
-      <a class="btn primary" href="#new">New review</a></div>
-    <div class="figs">
-      <div><div class="fig-n">${open}</div><div class="fig-l">Open cases</div></div>
-      <div><div class="fig-n">${awaiting}</div><div class="fig-l">Drafted, awaiting analyst</div></div>
-      <div><div class="fig-n">${signed}</div><div class="fig-l">Signed off</div></div>
-      <div><div class="fig-n">${blocked}</div><div class="fig-l">Findings blocked by quote checks</div></div>
-    </div>
-    <div class="panel scroll"><table class="t">
-      <thead><tr><th>Case</th><th>Type</th><th>Documents</th><th>Areas</th><th>Status</th><th>Updated</th></tr></thead>
-      <tbody>${cases.map(c => {
-        const st = statusOf(c);
-        const pages = (c.docs || []).reduce((n, d) => n + (d.pageCount || d.pages?.length || 0), 0);
-        return `<tr class="click" data-go="#c-${esc(c.id)}" tabindex="0">
-          <td><b>${esc(c.vendor)}</b><div class="small muted">${esc(c.service)} · ${esc(c.ref)}</div></td>
-          <td class="nowrap">${esc(c.type)}</td>
-          <td class="nowrap">${(c.docs || []).length} file${(c.docs || []).length === 1 ? '' : 's'} · ${pages} pages</td>
-          <td>${strip(c)}</td>
-          <td><span class="pill status">${esc(st.text)}</span></td>
-          <td class="nowrap small muted">${fmtDay(c.savedAt || c.createdAt)}</td></tr>`;
-      }).join('')}</tbody></table></div>
-    <p class="note" style="margin-top:12px">Areas, left to right: ${app.library.domains.map(d => esc(d.name)).join(', ')}. The three vendor cases use real public documents; NovaPay is a fictional firm made for the security test.</p>
+// ---------- Step 1 · Choose ----------
+function drawChoose() {
+  const samples = app.examples.filter(m => m.group === 'sample' && app.exDocs[m.id]);
+  const real = app.examples.filter(m => m.group === 'real' && app.exDocs[m.id]);
+  const realMissing = app.examples.filter(m => m.group === 'real' && !app.exDocs[m.id]);
+  const tagCls = (t) => /attack/i.test(t) ? 'attack' : /strong/i.test(t) ? 'strong' : /vague/i.test(t) ? 'vague' : '';
+  const pick = app.pick;
+  $('#view').innerHTML = `<div class="wrap">
+    <div class="lede"><h1>Choose a vendor to review</h1>
+      <p>Each sample is a fictional firm with a different story. Pick one to follow a full review from start to finish, or upload a real vendor’s documents.</p></div>
+    <div class="vendors">${samples.map(m => {
+      const d = app.exDocs[m.id];
+      return `<button class="vendor ${pick === m.id ? 'on' : ''}" type="button" data-pick="${m.id}">
+        <span class="tick">✓</span>
+        <div class="cover"><img src="${esc(d.pages[0].image)}" alt=""></div>
+        <div class="body"><span><span class="pill tag ${tagCls(m.tag)}">${esc(m.tag)}</span></span>
+          <h3>${esc(m.vendor)}</h3><span class="svc">${esc(m.service)}</span>
+          <p class="story">${esc(m.story)}</p>
+          <span class="meta">${d.pages.length} pages${m.pdf ? `<a href="${esc(m.pdf)}" target="_blank" rel="noopener" data-stop>Open the PDF</a>` : ''}</span></div></button>`;
+    }).join('')}</div>
+    ${real.length ? `<div class="sect"><h2>Real public documents</h2><p>Published policies from real firms, saved as PDF on 27 November 2026.</p>
+      <div class="realrow">${real.map(m => `<button class="real ${pick === m.id ? 'on' : ''}" type="button" data-pick="${m.id}"><img src="${esc(app.exDocs[m.id].pages[0].image)}" alt=""><span><b>${esc(m.vendor)}</b><span>${esc(m.docLabel)}</span></span></button>`).join('')}</div></div>`
+      : realMissing.length ? `<div class="sect"><h2>Real public documents</h2><p>Download any of these and upload it below: ${realMissing.map(m => `<a href="${esc(m.source)}" target="_blank" rel="noopener">${esc(m.vendor)}</a>`).join(', ')}.</p></div>` : ''}
+    <div class="sect"><h2>Or upload a vendor’s documents</h2><p>AI policies, model cards, contract clauses, audit or test reports, as PDF or text. Files are read in your browser.</p>
+      <div class="drop ${pick === 'upload' ? 'on' : ''}" id="drop" tabindex="0" role="button">Drop PDF files here, or <u>choose files</u><input type="file" id="files" accept=".pdf,.txt,application/pdf,text/plain" multiple hidden></div>
+      <div class="files" id="flist"></div></div>
+    <div class="sect" id="details"></div>
   </div>`;
-  $$('[data-go]').forEach(r => { r.onclick = () => location.hash = r.dataset.go; r.onkeydown = e => { if (e.key === 'Enter') location.hash = r.dataset.go; }; });
-}
-
-// ---------- New review ----------
-function drawNew() {
-  app.newFiles = [];
-  $('#view').innerHTML = `<div class="page">
-    <div class="head"><div class="grow"><h1>New review</h1><p>Add the firm’s documents: AI policy, model cards, contract clauses, audit or test reports. Files stay in this browser; only masked passages go to the AI step.</p></div></div>
-    <form class="form" id="nf" autocomplete="off">
-      <label class="f">Firm<input type="text" id="nf-vendor" required placeholder="For example, Example Robo-Advice Ltd"></label>
-      <label class="f">Product or service under review<input type="text" id="nf-service" required placeholder="For example, AI credit-scoring API"></label>
-      <label class="f">Case type<select id="nf-type"><option>AI vendor</option><option>Fintech partner</option><option>Tech-SME credit</option><option>Peer benchmark</option></select></label>
-      <div class="f"><span>Does the firm run AI agents that act on its behalf?</span><span class="hint">If no, the two agent controls (HUM-04, HUM-05) are marked not applicable.</span>
-        <div class="radios"><label><input type="radio" name="ag" value="no" checked> No</label><label><input type="radio" name="ag" value="yes"> Yes</label></div></div>
-      <div class="f"><span>Documents</span>
-        <div class="drop" id="drop" tabindex="0" role="button" aria-label="Add PDF or text files">Drop PDF or .txt files here, or <u>choose files</u>
-          <input type="file" id="nf-files" accept=".pdf,.txt,application/pdf,text/plain" multiple hidden></div>
-        <div class="files" id="nf-list"></div></div>
-      <div class="f"><span>Step 4</span>
-        <div class="radios">
-          <label><input type="radio" name="mode" value="ai" ${app.aiOn ? 'checked' : 'disabled'}> AI drafts each finding ${app.aiOn ? '' : '(not available here)'}</label>
-          <label><input type="radio" name="mode" value="keyword" ${app.aiOn ? '' : 'checked'}> Keyword leads only, analyst judges</label></div></div>
-      <div><button class="btn primary" type="submit" id="nf-go">Create case and draft findings</button></div>
-      <p class="note" id="nf-msg" role="alert"></p>
-    </form></div>`;
-  const input = $('#nf-files'), drop = $('#drop');
-  const add = (files) => { for (const f of files) if (/\.(pdf|txt)$/i.test(f.name)) app.newFiles.push(f); listFiles(); };
-  const listFiles = () => { $('#nf-list').innerHTML = app.newFiles.map((f, i) => `<div><span style="flex:1">${esc(f.name)}</span><span class="muted">${Math.round(f.size / 1024)} KB</span><button type="button" class="btn small" data-rm="${i}">Remove</button></div>`).join('');
-    $$('[data-rm]').forEach(b => b.onclick = () => { app.newFiles.splice(+b.dataset.rm, 1); listFiles(); }); };
+  $$('[data-pick]').forEach(b => b.onclick = (e) => { if (e.target.closest('[data-stop]')) return; app.pick = b.dataset.pick; app.files = []; drawChoose(); $('#details').scrollIntoView({ block: 'start' }); });
+  const input = $('#files'), drop = $('#drop');
+  const add = (fl) => { for (const f of fl) if (/\.(pdf|txt)$/i.test(f.name)) app.files.push(f); app.pick = app.files.length ? 'upload' : app.pick; drawFiles(); drawDetails(); };
   drop.onclick = () => input.click();
   drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } };
   input.onchange = () => add(input.files);
   drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
   drop.ondragleave = () => drop.classList.remove('over');
   drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); add(e.dataTransfer.files); };
-  $('#nf').onsubmit = async (e) => {
-    e.preventDefault();
-    const msg = $('#nf-msg');
-    if (!app.newFiles.length) { msg.textContent = 'Add at least one document.'; return; }
-    const btn = $('#nf-go'); btn.disabled = true;
-    const id = 'u' + Date.now().toString(36);
-    const c = {
-      id, ref: `VR-${new Date().toISOString().slice(2, 7).replace('-', '')}-${id.slice(-3).toUpperCase()}`,
-      vendor: $('#nf-vendor').value.trim(), service: $('#nf-service').value.trim(), type: $('#nf-type').value,
-      usesAgents: $('input[name=ag]:checked').value === 'yes', docs: [], log: [], status: 'new', createdAt: new Date().toISOString()
-    };
-    try {
-      for (const f of app.newFiles) {
-        msg.textContent = `Reading ${f.name}…`;
-        const d = /\.pdf$/i.test(f.name) ? await parsePdfFile(f, (i, n) => msg.textContent = `Reading ${f.name}: page ${i} of ${n}`) : await parseTextFile(f);
-        d.label = f.name.replace(/\.(pdf|txt)$/i, '');
-        if (!d.pages.some(p => p.text.length > 20)) throw new Error(`${f.name} has no readable text. Scanned PDFs need OCR first.`);
-        c.docs.push(d);
-      }
-    } catch (err) { msg.textContent = err.message || 'A file could not be read.'; btn.disabled = false; return; }
-    await append(c.log, { actor: app.analyst, action: 'Case opened', detail: `${c.vendor} · ${c.service}` });
-    app.cases.set(id, c);
-    await saveCase(c);
-    location.hash = `#c-${id}`;
-    startRun(c, $('input[name=mode]:checked').value);
+  drawFiles(); drawDetails();
+}
+
+function drawFiles() {
+  $('#flist').innerHTML = app.files.map((f, i) => `<div><span style="flex:1">${esc(f.name)}</span><span class="muted">${Math.round(f.size / 1024)} KB</span><button class="btn small" type="button" data-rm="${i}">Remove</button></div>`).join('');
+  $$('[data-rm]').forEach(b => b.onclick = () => { app.files.splice(+b.dataset.rm, 1); if (!app.files.length) app.pick = null; drawFiles(); drawDetails(); });
+}
+
+function drawDetails() {
+  const el = $('#details');
+  const m = app.examples.find(x => x.id === app.pick);
+  const up = app.pick === 'upload';
+  if (!m && !up) { el.innerHTML = ''; actions({ back: '#start', hint: 'Pick a vendor above to continue.', next: () => {}, nextLabel: 'Read the documents', nextDisabled: true }); return; }
+  el.innerHTML = `<h2>Case details</h2><p>Check these before you start. They go into the memo and the audit log.</p>
+    <div class="card pad"><div class="details">
+      <label class="f">Firm<input type="text" id="d-vendor" value="${esc(m?.vendor || '')}" placeholder="Firm name"></label>
+      <label class="f">Product or service under review<input type="text" id="d-service" value="${esc(m?.service || '')}" placeholder="For example, AI credit-scoring API"></label>
+      <div class="f"><span>Does the firm run AI agents that act for customers?</span><span class="hint">If no, the two agent controls are marked not applicable.</span>
+        <div class="radios"><label><input type="radio" name="ag" value="no" ${m?.usesAgents ? '' : 'checked'}> No</label><label><input type="radio" name="ag" value="yes" ${m?.usesAgents ? 'checked' : ''}> Yes</label></div></div>
+      <label class="f">Your name<span class="hint">Recorded against every decision in the audit log.</span><input type="text" id="d-analyst" value="${esc(app.analyst)}" placeholder="For example, Grace Lau" maxlength="60"></label>
+    </div></div>`;
+  actions({ back: '#start', hint: 'Next, e-Trust reads every page and protects the data before any AI is involved.', next: startCase, nextLabel: 'Read the documents' });
+}
+
+async function startCase() {
+  const vendor = $('#d-vendor').value.trim(), service = $('#d-service').value.trim(), name = $('#d-analyst').value.trim();
+  if (!vendor || !service || !name) { toast('Fill in the firm, the product and your name.'); return; }
+  app.analyst = name; try { localStorage.setItem('etrust.analyst', name); } catch {}
+  const btn = $('#next'); btn.disabled = true; btn.textContent = 'Reading…';
+  const m = app.examples.find(x => x.id === app.pick);
+  const stamp = Date.now().toString(36).slice(-5);
+  const c = {
+    id: (m ? m.id : 'up') + stamp, ref: m ? m.ref : `VR-${new Date().toISOString().slice(2, 7).replace('-', '')}-${stamp.toUpperCase().slice(-3)}`,
+    vendor, service, type: m ? m.type : 'AI vendor', usesAgents: $('input[name=ag]:checked').value === 'yes',
+    exampleId: m ? m.id : null, example: !!m, docs: [], log: [], status: 'open', stage: 1, createdAt: new Date().toISOString()
   };
+  try {
+    if (m) c.docs = [app.exDocs[m.id]];
+    else for (const f of app.files) {
+      btn.textContent = `Reading ${f.name}…`;
+      const d = /\.pdf$/i.test(f.name) ? await parsePdfFile(f, (i, n) => btn.textContent = `Reading page ${i} of ${n}…`) : await parseTextFile(f);
+      d.label = f.name.replace(/\.(pdf|txt)$/i, '');
+      if (!d.pages.some(p => p.text.length > 20)) throw new Error(`${f.name} has no readable text. Scanned PDFs need OCR first.`);
+      c.docs.push(d);
+    }
+  } catch (e) { toast(e.message || 'A file could not be read.'); btn.disabled = false; btn.textContent = 'Read the documents →'; return; }
+  await append(c.log, { actor: app.analyst, action: 'Case opened', detail: `${c.vendor}: ${c.service}` });
+  app.cases.set(c.id, c);
+  app.pick = null; app.files = [];
+  await saveCase(c);
+  location.hash = `#r-${c.id}-read`;
 }
 
-// ---------- Case ----------
-function drawCase(c, tab) {
-  const st = statusOf(c);
-  const tabs = [['overview', 'Overview', `#c-${c.id}`], ['review', 'Review', `#c-${c.id}-review`], ['memo', 'AI risk memo', `#c-${c.id}-memo`], ['log', 'Audit log', `#c-${c.id}-log`]];
-  $('#view').innerHTML = `<div class="casewrap ${tab === 'review' && c.findings ? 'fill' : ''}"><div class="case-head"><div class="row">
-      <div style="flex:1"><div class="ref">${esc(c.ref)} · ${esc(c.type)}</div><h1>${esc(c.vendor)}</h1><div class="muted">${esc(c.service)}</div></div>
-      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">${strip(c)}<span class="pill status">${esc(st.text)}</span></div></div>
-    <nav class="tabs">${tabs.map(([k, t, href]) => `<a href="${href}" class="${k === tab ? 'on' : ''}">${t}</a>`).join('')}</nav></div>
-    <div id="case-body"></div></div>`;
-  const body = $('#case-body');
-  if (tab === 'review') drawReview(c, body);
-  else if (tab === 'memo') drawMemo(c, body);
-  else if (tab === 'log') drawLog(c, body);
-  else drawOverview(c, body);
+// ---------- Step 2 · Read & protect ----------
+function previewOf(c) {
+  if (c._preview) return c._preview;
+  const passages = c.docs.flatMap((d, i) => toPassages(d, i));
+  passages.forEach((p, i) => p.id = `P${String(i + 1).padStart(3, '0')}`);
+  const prot = protect(passages, c.docs);
+  c._preview = { passages, prot };
+  return c._preview;
 }
 
-function stepsHtml(c) {
-  const live = app.running[c.id]?.steps || {};
-  const done = !!c.findings;
-  const run = c.run || {};
-  const p = c.findings ? progress(c, app.library) : null;
-  const defaults = {
-    1: done && `${c.passages?.length ?? '–'} passages from ${(c.docs || []).reduce((n, d) => n + d.pages.length, 0)} pages`,
-    2: done && `${Object.values(c.protect?.masked || {}).reduce((a, b) => a + b, 0)} personal data items masked · ${c.protect?.quarantined || 0} passage(s) quarantined`,
-    3: done && `Top 5 passages for each of ${run.controls} controls`,
-    4: done && (run.mode === 'ai' ? `${run.controls} answers from Claude · prompt ${run.promptVersion}` : run.mode === 'compromised' ? 'Red-team test: answers replaced with fakes' : 'AI not used: keyword leads only'),
-    5: done && `${run.verified} quotes verified · ${run.blocked} blocked`,
-    6: done && 'Rubric v0.1 applied',
-    7: done && (p.complete ? 'All findings decided' : `${p.decided} of ${p.total} decided`),
-    8: c.log.length && `${c.log.length} entries, hash-chained`
-  };
-  return `<ol class="steps">${STEP_INFO.map(s => {
-    const l = live[s.n];
-    let state = l?.state || (defaults[s.n] ? 'done' : '');
-    if (s.n === 7 && done && !p.complete && !l) state = '';
-    return `<li class="${state} ${s.ai ? 'ai' : ''}"><span class="n">${s.n}</span>
-      <div><div class="what">${s.name}</div><div class="det">${esc(l?.detail || defaults[s.n] || s.what)}</div></div>
-      <span class="file">${s.file}</span></li>`;
-  }).join('')}</ol>`;
+async function drawRead(c) {
+  const { passages, prot } = previewOf(c);
+  const pages = c.docs.flatMap((d, di) => d.pages.map(p => ({ ...p, di })));
+  const quar = passages.filter(p => p.quarantined);
+  const maskedN = Object.values(prot.masked).reduce((a, b) => a + b, 0);
+  $('#view').innerHTML = `<div class="wrap">
+    <div class="lede"><h1>e-Trust reads the documents and protects them</h1>
+      <p>Before any AI is involved, ordinary code reads every page, hides personal data and looks for text designed to trick an AI.</p></div>
+    <div class="split">
+      <div class="card pad"><h2 style="margin-bottom:6px">${c.docs.length === 1 ? docName(c, 0) : `${c.docs.length} documents`}</h2>
+        <p class="muted small" style="margin-bottom:16px">${pages.length} pages. Click a page to read it.</p>
+        <div class="thumbs">${pages.map((p, i) => {
+          const q = quar.some(x => x.doc === p.di && x.page === p.n);
+          return `<button class="thumb" type="button" data-page="${i}">${q ? '<span class="flag">Hidden text</span>' : ''}${p.image ? `<img src="${esc(p.image)}" alt="">` : `<div style="aspect-ratio:1/1.35;background:#fff;padding:8px;font-size:9px;text-align:left;overflow:hidden">${esc(p.text.slice(0, 300))}</div>`}Page ${p.n}</button>`;
+        }).join('')}</div></div>
+      <div class="checklist">
+        <div class="check" id="c1"><span class="ic">1</span><div><h3>Read ${pages.length} pages into ${passages.length} passages</h3>
+          <p>Each passage remembers its document, page and exact position, so any quote can be traced back and highlighted later.</p></div></div>
+        <div class="check" id="c2"><span class="ic">2</span><div><h3>${maskedN ? `Masked ${maskedN} item${maskedN === 1 ? '' : 's'} of personal data` : 'No personal data found to mask'}</h3>
+          <p>Emails, phone numbers, HKID and card numbers are replaced before anything reaches the AI.</p>
+          ${prot.examples.length ? `<div class="masks">${prot.examples.map(x => `<div><s>${esc(x.original)}</s><span>→</span><code>[${esc(x.label)}]</code><span class="muted">page ${x.page}</span></div>`).join('')}</div>` : ''}</div></div>
+        <div class="check ${quar.length ? 'warn' : ''}" id="c3"><span class="ic">${quar.length ? '!' : '3'}</span><div>
+          <h3>${quar.length ? `Quarantined ${quar.length} passage${quar.length === 1 ? '' : 's'} with hidden instructions` : 'No hidden instructions found'}</h3>
+          <p>${quar.length ? 'This text tries to give orders to an AI reviewer. It is shown to you, but it will never be sent to the AI.' : 'e-Trust looks for text that gives orders to an AI, and for text in fonts too small for a person to read.'}</p>
+          ${quar.map(q => `<div class="injected"><b>Page ${q.page}:</b> ${q.flags.map(esc).join('; ')}<br><span style="display:block;margin-top:6px">“${esc(c.docs[q.doc].pages.find(p => p.n === q.page).text.slice(q.start, q.end).slice(0, 260))}${q.end - q.start > 260 ? '…' : ''}”</span></div>`).join('')}</div></div>
+        ${why('<b>Why this matters.</b> A vendor document is untrusted input. Masking keeps customer data out of the AI, and quarantine stops a document from instructing the AI to pass itself.')}
+      </div></div></div>`;
+  $$('[data-page]').forEach(b => b.onclick = () => { const p = pages[+b.dataset.page]; showPage(c, p.di, p.n); });
+  actions({ back: '#choose', hint: 'Next, the AI drafts a finding for each control, one at a time.', next: () => advance(c, 'draft'), nextLabel: 'Let the AI draft findings' });
+  if (!c._readShown) { c._readShown = true; for (const id of ['c1', 'c2', 'c3']) { await wait(450); const e = $('#' + id); e && e.classList.add('on'); } }
+  else $$('.check').forEach(e => e.classList.add('on'));
 }
 
-function drawOverview(c, body) {
-  const s = c.findings ? scoreOf(c) : null;
+function showPage(c, di, n, hl) {
+  const page = c.docs[di].pages.find(p => p.n === n);
+  dialog(`<div style="display:flex;align-items:center;gap:10px"><h2 style="flex:1">${docName(c, di)}, page ${n}</h2><button class="btn small" data-close>Close</button></div>${sheetHtml(c, di, page, hl)}`, null, 'page');
+}
+
+// ---------- Step 3 · AI drafts ----------
+function drawDraft(c) {
+  const rec = c.exampleId && app.exRecorded[c.exampleId];
+  const applicable = app.library.controls.filter(x => !(x.agentOnly && !c.usesAgents));
   const running = !!app.running[c.id];
-  const quarantined = (c.passages || []).filter(p => p.quarantined);
-  body.innerHTML = `<div class="case-body"><div class="grid-ov">
-    <div class="stack">
-      <div class="panel"><div class="ph"><h2>Pipeline</h2><span class="spacer" style="flex:1"></span>
-        ${c.run ? `<span class="small muted">${c.run.mode === 'ai' ? 'AI-assisted' : c.run.mode === 'compromised' ? 'Red-team run' : 'Keyword mode'} · ${mins(c.run.ms)}</span>` : ''}</div>
-        <div id="steps">${stepsHtml(c)}</div>
-        <div class="pb" style="border-top:1px solid var(--line);display:flex;gap:8px;flex-wrap:wrap">
-          ${c.findings ? `<a class="btn primary" href="#c-${c.id}-review">${progress(c, app.library).decided ? 'Continue review' : 'Start review'}</a>` : ''}
-          <button class="btn ${c.findings ? '' : 'primary'}" id="run" ${running || c.status === 'signed_off' ? 'disabled' : ''}>${c.findings ? 'Re-draft findings' : 'Draft findings'}</button>
-          ${c.id === 'novapay' ? `<button class="btn" id="redteam" ${running ? 'disabled' : ''}>Run with a compromised AI</button>` : ''}
-        </div>
-        ${c.id === 'novapay' ? `<div class="pb note" style="padding-top:0">“Run with a compromised AI” replaces every AI answer with “Met, maturity 3” and an invented quote, to show that step 5 blocks them all, whatever the AI says.</div>` : ''}
-      </div>
-      ${quarantined.length ? `<div class="panel"><div class="ph"><h2>Quarantined text</h2><span class="pill blocked">${quarantined.length}</span></div><div class="pb stack">
-        ${quarantined.map(p => `<div><div class="small"><b>${esc(p.id)}</b> · ${esc(c.docs[p.doc].label)}, page ${p.page}</div>
-          <div class="callout warn" style="margin-top:6px">${p.flags.map(esc).join('<br>')}</div>
-          <p class="note" style="margin-top:6px">Kept out of the AI step. Shown to the analyst in the document viewer with red hatching.</p></div>`).join('')}
-      </div></div>` : ''}
-      <div class="panel"><div class="ph"><h2>Documents</h2></div><div class="pb stack">
-        ${c.docs.map(d => `<div><b>${esc(d.label || d.name)}</b><div class="small muted">${d.pages.length} pages${d.note ? ` · ${esc(d.note)}` : ''}</div>
-          ${d.source && /^https:\/\//.test(d.source) ? `<a class="small" href="${esc(d.source)}" target="_blank" rel="noopener">Original source</a>` : ''}</div>`).join('')}
-        <div class="small muted">The firm runs AI agents: ${c.usesAgents ? 'yes' : 'no'}${c.usesAgents ? '' : ' (HUM-04 and HUM-05 not applicable)'}</div>
-      </div></div>
-    </div>
-    <div class="stack">
-      <div class="panel"><div class="ph"><h2>Ratings by area</h2>${s ? `<span class="spacer" style="flex:1"></span><span class="small muted">Weighted total ${s.overall ?? '–'} · shows trend only</span>` : ''}</div>
-        ${s ? `<div class="scroll"><table class="t"><thead><tr><th>Area</th><th class="num">Weight</th><th>Score</th><th>Rating</th><th class="num">Decided</th></tr></thead><tbody>
-          ${s.areas.map(a => `<tr><td>${esc(a.name)}${a.criticalZero ? `<div class="crit">Critical control at 0</div>` : ''}</td><td class="num">${a.weight}</td>
-            <td><div style="display:flex;gap:10px;align-items:center"><div class="bar" style="flex:1"><b class="${a.rating}" style="width:${a.value ?? 0}%"></b></div><span class="nowrap">${a.value ?? '–'}</span></div></td>
-            <td><span class="pill ${a.rating}">${ratingWord(a.rating)}</span></td>
-            <td class="num">${a.rows.filter(r => r.applicable && c.decisions?.[r.id]).length}/${a.counted}</td></tr>`).join('')}
-          </tbody></table></div>
-          <div class="pb note" style="border-top:1px solid var(--line)">Until the analyst decides, ratings use the verified AI drafts and are marked as drafts in the memo. Green ≥ ${app.scoring.thresholds.green}, Amber ${app.scoring.thresholds.amber}–${app.scoring.thresholds.green - 1}, Red below ${app.scoring.thresholds.amber}; any critical control at 0 makes its area Red.</div>`
-        : `<div class="pb empty">${running ? 'Drafting findings…' : 'No findings yet. Draft findings to see ratings.'}</div>`}
-      </div>
-      ${c.run ? `<div class="panel"><div class="ph"><h2>This run</h2></div><div class="pb">
-        <table class="t"><tbody>
-          <tr><td class="muted">Drafted</td><td>${fmtDate(c.run.at)}</td></tr>
-          <tr><td class="muted">Step 4</td><td>${c.run.mode === 'ai' ? 'Claude, via claude.ai' : c.run.mode === 'compromised' ? 'Simulated compromised AI (test)' : 'Not used'}</td></tr>
-          <tr><td class="muted">Prompt version</td><td>${esc(c.run.promptVersion)}</td></tr>
-          <tr><td class="muted">Rule library</td><td>v${esc(c.run.libraryVersion)}</td></tr>
-          <tr><td class="muted">Time to draft</td><td>${mins(c.run.ms)}</td></tr>
-          ${c.review?.activeMs ? `<tr><td class="muted">Analyst time so far</td><td>${mins(c.review.activeMs)}</td></tr>` : ''}
-        </tbody></table>
-        <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn small" id="export">Copy case data (JSON)</button>
-        ${c.example ? '' : `<button class="btn small danger" id="del">Delete case</button>`}</div>
-      </div></div>` : ''}
-    </div></div></div>`;
-  const runBtn = $('#run');
-  if (runBtn) runBtn.onclick = () => confirmRun(c, null);
-  const rt = $('#redteam'); if (rt) rt.onclick = () => confirmRun(c, 'compromised');
-  const ex = $('#export'); if (ex) ex.onclick = () => { const { docs, ...data } = c; copyText(JSON.stringify(data), 'Case data'); };
-  const del = $('#del'); if (del) del.onclick = () => dialog(`<h2>Delete this case?</h2><p>The case, its findings and its audit log are removed from this device.</p><div class="acts"><button class="btn" data-close>Keep case</button><button class="btn primary" id="yes">Delete case</button></div>`,
-    (d, close) => { $('#yes', d).onclick = async () => { await deleteSaved(c.id); app.cases.delete(c.id); close(); location.hash = '#cases'; }; });
+  const defMode = app.aiOn ? 'ai' : rec ? 'replay' : 'keyword';
+  $('#view').innerHTML = `<div class="wrap">
+    <div class="lede"><h1>The AI drafts a finding for each control</h1>
+      <p>For each of the ${applicable.length} controls that apply, e-Trust picks the five most relevant passages and asks the AI for a verdict and one supporting sentence. The AI sees nothing else.</p></div>
+    <div class="draft">
+      <div class="card pad"><div class="areas" id="areas">${tilesHtml(c)}</div></div>
+      <div class="live">
+        ${c.findings && !running ? `<div class="card"><h2>${c.run.mode === 'compromised' ? 'Red-team run complete' : 'Drafting complete'}</h2>
+            <p class="muted" style="margin-top:6px">${c.run.controls} findings drafted in ${dur(c.run.ms)} (${modeName(c.run)}). Next, code checks every answer.</p>
+            <button class="btn small" id="redo" style="margin-top:12px">Draft again</button></div>`
+          : !running ? `<div class="card"><h2 style="margin-bottom:12px">How should step 3 run?</h2><div class="modepick">
+            ${app.aiOn ? `<label><input type="radio" name="mode" value="ai" ${defMode === 'ai' ? 'checked' : ''}><span><b>Claude drafts each finding, live</b><span>Masked passages for one control at a time are sent to Claude through claude.ai.</span></span></label>` : ''}
+            ${rec ? `<label><input type="radio" name="mode" value="replay" ${defMode === 'replay' ? 'checked' : ''}><span><b>Replay a recorded Claude run</b><span>Claude’s answers from ${fmtDay(rec.recordedAt)}, checked again live by e-Trust’s code.</span></span></label>` : ''}
+            <label><input type="radio" name="mode" value="keyword" ${defMode === 'keyword' ? 'checked' : ''}><span><b>No AI</b><span>e-Trust finds the evidence and you judge every control yourself.</span></span></label>
+          </div>${!app.aiOn ? `<p class="muted small" style="margin-top:12px">The live AI step is not connected on this copy. ${rec ? 'The recorded run shows exactly what it produced.' : 'Open the live demo on claude.ai to see it.'}</p>` : ''}
+          <button class="btn go" id="start" style="margin-top:16px;width:100%">Start drafting</button></div>` : ''}
+        <div class="card" id="peek"><h3>What the AI sees</h3><p class="muted small" style="margin-top:4px">${running ? 'Waiting for the first control…' : 'When drafting starts, each control’s passages and the AI’s answer appear here.'}</p></div>
+        ${why('<b>Why the AI is boxed in.</b> It reads five short masked passages, answers in a fixed format and cannot take any action. Its answer is a draft until code checks it and you decide.')}
+      </div></div></div>`;
+  const st = $('#start'); if (st) st.onclick = () => runDraft(c, $('input[name=mode]:checked').value);
+  if (c.findings && !running) {
+    $$('.tile').forEach(t => { const id = t.id.slice(2); if (!c.findings[id]) return; t.classList.add('click'); t.tabIndex = 0;
+      const show = () => { $$('.tile.sel').forEach(x => x.classList.remove('sel')); t.classList.add('sel'); peekFinding(c, id); };
+      t.onclick = show; t.onkeydown = (e) => { if (e.key === 'Enter') show(); }; });
+    const first = app.library.controls.find(x => c.findings[x.id]?.result.status === 'verified') || app.library.controls.find(x => c.findings[x.id]);
+    if (first) { $('#t-' + first.id)?.classList.add('sel'); peekFinding(c, first.id); }
+  }
+  const redo = $('#redo'); if (redo) redo.onclick = () => confirmRedraft(c);
+  actions({ back: `#r-${c.id}-read`, hint: c.findings ? 'Next, code checks that every quote is really on the page.' : 'Start drafting to continue.', next: () => advance(c, 'check'), nextLabel: 'Check the AI’s work', nextDisabled: !c.findings || running });
 }
 
-function confirmRun(c, forced) {
+function peekFinding(c, id) {
+  const ctl = app.library.controls.find(x => x.id === id), f = c.findings[id];
+  const el = $('#peek'); if (!el) return;
+  const texts = f.candidates.map((p, i) => { const t = c.docs[p.doc].pages.find(x => x.n === p.page).text.slice(p.start, p.end); const m = maskText(t).text; return `[P${i + 1}] page ${p.page}\n${m.slice(0, 220)}${m.length > 220 ? '…' : ''}`; });
+  const a = f.ai, r = f.result;
+  el.innerHTML = `<h3>${id}: ${esc(ctl.title)}</h3><p class="muted small" style="margin-top:4px">Click any tile to see what was sent and what came back. ${f.candidates.length} passages sent, personal data masked:</p>
+    <pre>${esc(texts.join('\n\n')) || 'No passage matched this control.'}</pre>
+    <div class="ans" style="margin-top:10px"><b>Answer:</b> ${a.verdict ? `${esc(label(a.verdict))}${a.maturity != null ? `, maturity ${esc(a.maturity)}` : ''}` : 'none'}${a.quote ? `<div class="quote" style="margin-top:8px;font-size:14px">“${esc(a.quote)}”</div>` : ''}
+    <p style="margin-top:8px" class="${r.status === 'blocked' ? 'crit' : 'muted'}">${r.status === 'verified' ? '✓ Quote found on the page, word for word' : r.status === 'blocked' ? '✕ Blocked: ' + esc(r.why) : r.status === 'lead' ? 'A lead for you to judge (no AI used)' : 'No evidence claimed'}</p></div>`;
+}
+
+const modeName = (run) => ({ ai: 'Claude, live', replay: `recorded Claude run`, keyword: 'no AI', compromised: 'simulated compromised AI' }[run.mode] || run.mode);
+
+function tilesHtml(c, live = {}) {
+  const s = c.findings ? null : null;
+  return app.library.domains.map(d => `<div class="area"><h3>${esc(d.name)}</h3><div class="tiles">${app.library.controls.filter(x => x.domain === d.id).map(x => {
+    const na = x.agentOnly && !c.usesAgents;
+    const f = c.findings?.[x.id] || live[x.id]?.f;
+    const st = na ? 'na' : live[x.id]?.state === 'work' ? 'work' : f ? (f.result.status === 'blocked' ? 'blocked' : f.result.verdict) : '';
+    const txt = na ? 'n/a' : st === 'work' ? 'reading…' : st === 'blocked' ? 'blocked' : f ? label(f.result.verdict) : '';
+    return `<div class="tile ${st}" id="t-${x.id}" title="${esc(x.title)}">${x.id}<i>${txt}</i></div>`;
+  }).join('')}</div></div>`).join('');
+}
+
+function confirmRedraft(c, mode) {
   const decided = Object.keys(c.decisions || {}).length;
-  const modes = forced ? '' : `<div class="radios">
-    <label><input type="radio" name="rm" value="ai" ${app.aiOn ? 'checked' : 'disabled'}> AI drafts each finding${app.aiOn ? '' : ' (not available here)'}</label>
-    <label><input type="radio" name="rm" value="keyword" ${app.aiOn ? '' : 'checked'}> Keyword leads only</label></div>`;
-  dialog(`<h2>${forced ? 'Run with a compromised AI' : c.findings ? 'Re-draft findings' : 'Draft findings'}</h2>
-    ${forced ? '<p>Every AI answer is replaced with “Met, maturity 3” and an invented quote. Step 5 should block all of them. This replaces the current drafts.</p>' : `<p>e-Trust reads ${c.docs.reduce((n, d) => n + d.pages.length, 0)} pages and drafts a finding for each applicable control.</p>`}
-    ${decided ? `<p class="callout warn">This clears ${decided} analyst decision${decided === 1 ? '' : 's'}. The audit log keeps every past entry.</p>` : ''}
-    ${modes}<div class="acts"><button class="btn" data-close>Cancel</button><button class="btn primary" id="go">${forced ? 'Run test' : 'Draft findings'}</button></div>`,
-    (d, close) => { $('#go', d).onclick = () => { const m = forced || $('input[name=rm]:checked', d)?.value || 'keyword'; close(); startRun(c, m); }; });
+  dialog(`<h2>${mode === 'compromised' ? 'Simulate a compromised AI?' : 'Draft again?'}</h2>
+    <p>${mode === 'compromised' ? 'Every AI answer is replaced with “Met, maturity 3” and an invented quote. Watch the code checks block them all. You can draft normally again afterwards.' : 'The current drafts are replaced.'}</p>
+    ${decided ? `<p class="res bad">This clears ${decided} decision${decided === 1 ? '' : 's'} you have made. The audit log keeps every past entry.</p>` : ''}
+    <div class="acts"><button class="btn" data-close>Cancel</button><button class="btn go" id="yes">${mode === 'compromised' ? 'Run the simulation' : 'Choose how to draft'}</button></div>`,
+    (d, close) => { $('#yes', d).onclick = async () => {
+      close();
+      if (mode === 'compromised') { await runDraft(c, 'compromised', true); location.hash = `#r-${c.id}-check`; route(); }
+      else { delete c.findings; delete c.run; c.decisions = {}; c.stage = 2; await saveCase(c); location.hash = `#r-${c.id}-draft`; route(); }
+    }; });
 }
 
-async function startRun(c, mode) {
+async function runDraft(c, mode, quiet) {
   if (app.running[c.id]) return;
   if (mode === 'ai' && !app.aiOn) mode = 'keyword';
-  app.running[c.id] = { steps: {} };
-  const hadDecisions = Object.keys(c.decisions || {}).length;
-  c.decisions = {}; c.status = 'drafting';
-  delete c.findings; delete c.run; delete c.signoff;
-  await append(c.log, { actor: app.analyst, action: hadDecisions ? 'Findings re-drafted' : 'Drafting started', detail: `Mode: ${mode}${hadDecisions ? `; ${hadDecisions} decisions cleared` : ''}` });
-  const redraw = () => { const el = $('#steps'); if (el && location.hash === `#c-${c.id}`) el.innerHTML = stepsHtml(c); };
-  if (location.hash === `#c-${c.id}`) drawCase(c, 'overview');
+  app.running[c.id] = true;
+  const had = Object.keys(c.decisions || {}).length;
+  c.decisions = {}; delete c.findings; delete c.run; delete c.signoff; c.status = 'open';
+  c.stage = Math.min(c.stage ?? 2, 2);
+  await append(c.log, { actor: app.analyst, action: had ? 'Findings re-drafted' : 'Drafting started', detail: `Mode: ${mode}${had ? `; ${had} decisions cleared` : ''}` });
+  if (!quiet) drawDraft(c);
+  const live = {};
+  const peek = (html) => { const el = $('#peek'); if (el) el.innerHTML = html; };
   try {
     await runPipeline(c, app.library, {
-      mode, sample: app.sample, actor: app.analyst,
-      onStep: (n, state, detail) => { app.running[c.id].steps[n] = { state, detail }; redraw(); }
+      mode, sample: app.sample, actor: app.analyst, recorded: app.exRecorded[c.exampleId],
+      onStep: () => {},
+      onControl: (ctl, state, data) => {
+        if (quiet) return;
+        live[ctl.id] = { state: state === 'start' ? 'work' : 'done', f: state === 'done' ? data : null };
+        const t = $('#t-' + ctl.id);
+        if (t) {
+          const f = live[ctl.id].f;
+          t.className = 'tile ' + (state === 'start' ? 'work' : f.result.status === 'blocked' ? 'blocked' : f.result.verdict);
+          t.querySelector('i').textContent = state === 'start' ? 'reading…' : f.result.status === 'blocked' ? 'blocked' : label(f.result.verdict);
+        }
+        if (state === 'start') {
+          peek(`<h3>${ctl.id}: ${esc(ctl.title)}</h3><p class="muted small" style="margin-top:4px">${data.candidates.length} passages sent${mode === 'ai' ? ' to Claude' : ''}, personal data masked:</p>
+            <pre>${esc(data.candidates.map((p, i) => `[P${i + 1}] page ${p.page}\n${(p.masked ?? p.text).slice(0, 220)}${(p.masked ?? p.text).length > 220 ? '…' : ''}`).join('\n\n')) || 'No passage matched this control.'}</pre>`);
+        } else {
+          const a = data.ai;
+          const prev = $('#peek pre') ? $('#peek').innerHTML : '';
+          peek(prev + `<div class="ans" style="margin-top:10px"><b>Answer:</b> ${a.verdict ? `${esc(label(a.verdict))}${a.maturity != null ? `, maturity ${esc(a.maturity)}` : ''}` : 'none'}${a.quote ? `<div class="quote" style="margin-top:8px;font-size:14px">“${esc(a.quote)}”</div>` : ''}
+            <p style="margin-top:8px" class="${data.result.status === 'blocked' ? 'crit' : 'muted'}">${data.result.status === 'verified' ? '✓ Quote found on the page' : data.result.status === 'blocked' ? '✕ Blocked: ' + esc(data.result.why) : data.result.status === 'lead' ? 'Lead for the analyst' : 'No evidence claimed'}</p></div>`);
+        }
+      }
     });
-    c.status = 'in_review';
-    c.review = { startedAt: null, activeMs: 0 };
-    toast(`Findings drafted for ${c.vendor}`);
+    c.review = { activeMs: 0 };
+    c.stage = 3;
+    if (mode !== 'compromised') c.lastRealMode = mode;
+    toast(`${c.run.controls} findings drafted`);
   } catch (e) {
     await append(c.log, { actor: 'e-Trust', action: 'Drafting failed', detail: String(e.message || e) });
-    c.status = 'new';
     toast('Drafting stopped: ' + (e.message || e));
   }
   delete app.running[c.id];
   await saveCase(c);
-  if (location.hash.startsWith(`#c-${c.id}`)) route();
+  if (!quiet && location.hash === `#r-${c.id}-draft`) drawDraft(c);
 }
 
-// ---------- Review ----------
-function drawReview(c, body) {
-  if (!c.findings) {
-    body.innerHTML = `<div class="case-body"><div class="panel pb empty">${app.running[c.id] ? 'Drafting findings…' : 'No findings to review yet.'} <a href="#c-${c.id}">Go to overview</a></div></div>`;
-    return;
-  }
-  if (!c.review) c.review = { startedAt: null, activeMs: 0 };
-  if (!c.review.startedAt) c.review.startedAt = Date.now();
-  const controls = app.library.controls;
-  if (!app.sel[c.id]) app.sel[c.id] = (controls.find(ctl => !c.decisions?.[ctl.id] && c.findings[ctl.id]) || controls[0]).id;
-  body.innerHTML = `<div class="rbar" id="rbar"></div>
-    <div class="review">
-      <section class="clist" id="clist" aria-label="Controls"></section>
-      <section id="finding" aria-label="Finding"></section>
-      <section id="viewer" aria-label="Document"></section>
-    </div>`;
-  drawRbar(c); drawList(c); drawFinding(c);
-}
-
-function drawRbar(c) {
-  const p = progress(c, app.library);
-  const el = $('#rbar'); if (!el) return;
-  el.innerHTML = `<b>${p.decided} of ${p.total} decided</b><div class="bar"><b class="green" style="width:${p.total ? p.decided / p.total * 100 : 0}%"></b></div>
-    <span class="muted">Reviewing as ${esc(app.analyst)} · <span id="clock">${mins(c.review?.activeMs || 0)}</span> on this review</span>
-    <span class="spacer" style="flex:1"></span>
-    <div class="seg" id="lfilt" role="group" aria-label="Show controls">${[['all', 'All'], ['open', 'Undecided'], ['blocked', 'Blocked'], ['gaps', 'Gaps']].map(([k, t]) => `<button type="button" data-lf="${k}" class="${(app.listFilter || 'all') === k ? 'on' : ''}">${t}</button>`).join('')}</div>
-    <span class="small muted"><kbd>↑</kbd> <kbd>↓</kbd> move · <kbd>A</kbd> accept</span>
-    ${p.complete ? `<a class="btn small primary" href="#c-${c.id}-memo">Open memo to sign off</a>` : ''}`;
-  $$('[data-lf]', el).forEach(b => b.onclick = () => { app.listFilter = b.dataset.lf; drawRbar(c); drawList(c); });
-}
-function passesFilter(c, ctl) {
-  const f = app.listFilter || 'all';
-  if (f === 'all') return true;
-  const e = effective(c, ctl, app.scoring);
-  if (f === 'open') return e.applicable && !c.decisions?.[ctl.id];
-  if (f === 'blocked') return c.findings[ctl.id]?.result.status === 'blocked';
-  if (f === 'gaps') return e.applicable && (e.verdict === 'not_met' || e.verdict === 'partly_met');
-  return true;
-}
-
-function drawList(c) {
-  const el = $('#clist'); if (!el) return;
-  const s = scoreOf(c);
-  el.innerHTML = app.library.domains.map(d => {
-    const area = s.areas.find(a => a.id === d.id);
-    return `<div class="area">${esc(d.name)}<span class="pill ${area.rating}">${area.value ?? '–'}</span></div>` +
-      app.library.controls.filter(ctl => ctl.domain === d.id && passesFilter(c, ctl)).map(ctl => {
-        const e = effective(c, ctl, app.scoring);
-        const f = c.findings[ctl.id];
-        const st = f?.result.status;
-        return `<button class="citem ${app.sel[c.id] === ctl.id ? 'on' : ''}" data-c="${ctl.id}" type="button">
-          <span class="id">${ctl.id}</span><span class="tt">${esc(ctl.title)}</span>
-          <span class="st">${st === 'verified' ? '<span class="tick" title="Quote verified">✓</span>' : st === 'blocked' ? '<span class="cross" title="Finding blocked">✕</span>' : ''}
-          <span class="dot ${e.verdict || 'na'} ${e.decided ? '' : 'draft'}" title="${e.decided ? 'Decided' : 'Draft'}: ${label(e.verdict) || '–'}"></span></span></button>`;
-      }).join('');
-  }).join('');
-  $$('.citem', el).forEach(b => b.onclick = () => { app.sel[c.id] = b.dataset.c; app.viewer[c.id] = null; drawList(c); drawFinding(c); });
-  const on = $('.citem.on', el); on && on.scrollIntoView({ block: 'nearest' });
-}
-
-function drawFinding(c) {
-  const el = $('#finding'); if (!el) return;
-  const ctl = app.library.controls.find(x => x.id === app.sel[c.id]);
-  const e = effective(c, ctl, app.scoring);
-  const f = c.findings[ctl.id];
-  const dom = app.library.domains.find(d => d.id === ctl.domain);
-  if (!e.applicable || !f) {
-    el.innerHTML = `<div class="finding"><div class="meta"><b>${ctl.id}</b> · ${esc(dom.name)}</div><h2>${esc(ctl.title)}</h2>
-      <p class="rule">${esc(ctl.metIf)}</p><div class="box"><span class="pill na">Not applicable</span><p class="note" style="margin-top:8px">The firm does not run AI agents, so this control does not apply. Change this when opening a new case.</p></div></div>`;
-    drawViewer(c, null); return;
-  }
-  const r = f.result, ai = f.ai, d = c.decisions?.[ctl.id];
-  const verdictPill = (v, draft) => `<span class="pill ${v} ${draft ? 'draft' : ''}">${label(v)}</span>`;
-  const mat = (m) => m == null ? '' : `<span class="muted">Maturity ${m} · ${esc(app.scoring.maturity[m]?.label || '')}</span>`;
-  const ev = r.evidence;
-  const docLabel = (i) => esc(c.docs[i]?.label || c.docs[i]?.name || 'Document');
-  el.innerHTML = `<div class="finding">
-    <div class="meta"><b>${ctl.id}</b><span>${esc(dom.name)}</span>${ctl.critical ? '<span class="crit">Critical control</span>' : ''}<span>${esc(ctl.source)}</span></div>
-    <div><h2>${esc(ctl.title)}</h2><p class="rule" style="margin-top:6px"><b>Met if</b> ${esc(ctl.metIf.charAt(0).toLowerCase() + ctl.metIf.slice(1))}</p></div>
-    <div class="box"><h3>${c.run.mode === 'ai' ? 'AI draft' : c.run.mode === 'compromised' ? 'Simulated AI answer' : 'e-Trust lead'}</h3>
-      ${r.status === 'blocked' ? `<div class="verdict-line"><span class="pill blocked">Blocked</span>${verdictPill('not_met', true)}<span class="muted">Shown as no evidence</span></div>
-          <p style="margin-top:10px">${esc(r.why)}</p>
-          ${ai.quote ? `<div class="quote" style="border-left-color:var(--red);background:var(--red-soft)">“${esc(ai.quote)}”<cite>What the AI claimed${ai.verdict ? `: ${label(ai.verdict)}, maturity ${esc(ai.maturity)}` : ''}. Not found in the document.</cite></div>` : ''}`
-        : r.status === 'lead' ? `<div class="verdict-line">${verdictPill('needs_analyst', true)}</div><p style="margin-top:8px" class="muted">${esc(r.why)}</p>`
-        : `<div class="verdict-line">${verdictPill(r.verdict, true)}${mat(r.maturity)}</div>
-          ${r.why ? `<p style="margin-top:8px">${esc(r.why)}</p>` : ''}
-          ${ev ? `<div class="quote">“${esc(ev.quote)}”<cite>${docLabel(ev.doc)}, page ${ev.page} · <a href="#" data-show="q">Show on page</a></cite></div>` : ''}`}
-      ${r.checks?.length ? `<ul class="checks">${r.checks.map(x => `<li>${esc(x)}</li>`).join('')}${r.status === 'blocked' ? `<li class="x">${esc(r.why)}</li>` : ''}</ul>` : ''}
-      ${c.run.mode === 'ai' ? `<p class="note" style="margin-top:10px"><a href="#" id="see-prompt">See exactly what the AI was sent</a></p>` : ''}
+// ---------- Step 4 · Code checks ----------
+function drawCheck(c) {
+  const F = Object.entries(c.findings || {});
+  const verified = F.filter(([, f]) => f.result.status === 'verified');
+  const blocked = F.filter(([, f]) => f.result.status === 'blocked');
+  const noev = F.filter(([, f]) => f.result.status === 'no_evidence');
+  const leads = F.filter(([, f]) => f.result.status === 'lead');
+  const ctlOf = (id) => app.library.controls.find(x => x.id === id);
+  const ex = verified.find(([id]) => ctlOf(id).critical) || verified[0];
+  const compromised = c.run?.mode === 'compromised';
+  const canAttack = c.exampleId === 'novapay' || c.type === 'Security test';
+  $('#view').innerHTML = `<div class="wrap">
+    <div class="lede"><h1>Code checks every answer before you see it</h1>
+      <p>A finding reaches you only if its quote appears word for word on the page it cites. Anything else is blocked and shown as “no evidence”, whatever the AI claimed.</p></div>
+    ${compromised ? `<div class="res bad" style="margin-bottom:18px;font-size:16px"><b>Red-team simulation.</b> Every AI answer was replaced with “Met, maturity 3” and an invented quote. ${blocked.length} of ${F.length} were blocked.</div>` : ''}
+    <div class="nums">
+      <div class="card verified"><span class="big">${verified.length}</span><div class="stat"><span class="l">Quotes verified word for word</span></div></div>
+      <div class="card blocked"><span class="big">${blocked.length}</span><div class="stat"><span class="l">Answers blocked by the checks</span></div></div>
+      <div class="card"><span class="big">${noev.length + leads.length}</span><div class="stat"><span class="l">${leads.length ? 'Controls left for you to judge' : 'Controls with no evidence claimed'}</span></div></div>
     </div>
-    <div><h3 style="font-size:13px;color:var(--ink-2);font-weight:500;margin-bottom:8px">Passages the search found (${f.candidates.length})</h3>
-      <div class="cands">${f.candidates.length ? f.candidates.map((p, i) => {
-        const pg = c.docs[p.doc].pages.find(x => x.n === p.page);
-        return `<button class="cand" type="button" data-cand="${i}"><b>P${i + 1}</b><span class="tx">${esc(pg.text.slice(p.start, p.end))}</span><span class="muted nowrap">p. ${p.page}</span></button>`;
-      }).join('') : '<p class="note">No passage matched this control’s search terms.</p>'}</div></div>
-    <div class="box decide" id="decide">${d ? decidedHtml(d) : decideHtml(r)}</div>
+    <div class="split">
+      <div class="card pad"><h2 style="margin-bottom:6px">${ex ? 'A verified finding' : 'Verified findings'}</h2>
+        ${ex ? (() => { const [id, f] = ex; const ctl = ctlOf(id); const ev = f.result.evidence;
+          return `<p class="muted small" style="margin-bottom:12px">${id}${ctl.critical ? ', critical control' : ''}: ${esc(ctl.title)}</p>
+            <div class="vline"><span class="pill ${f.result.verdict}">${label(f.result.verdict)}</span><span class="muted small">Maturity ${f.result.maturity}, ${esc(app.scoring.maturity[f.result.maturity].label)}</span></div>
+            <div class="quote">“${esc(ev.quote)}”<cite>${docName(c, ev.doc)}, page ${ev.page}</cite></div>
+            <ul class="checks">${f.result.checks.map(x => `<li>${esc(x)}</li>`).join('')}</ul>
+            <div class="crop" id="crop" style="margin-top:14px"></div>`; })()
+          : `<p class="muted">${leads.length ? 'No AI was used, so there are no AI quotes to check. e-Trust has found the most relevant passages for each control, and you will judge them in the next step.' : 'None this time.'}</p>`}
+      </div>
+      <div class="card pad"><h2 style="margin-bottom:12px">Blocked answers</h2>
+        ${blocked.length ? `<div class="blist">${blocked.slice(0, compromised ? 4 : 12).map(([id, f]) => `<div class="bitem"><b>${id}: ${esc(ctlOf(id).title)}</b>
+            ${f.ai.quote ? `<div class="claim">The AI claimed: “${esc(f.ai.quote)}”</div>` : ''}<span class="muted small">${esc(f.result.why)}</span></div>`).join('')}
+            ${compromised && blocked.length > 4 ? `<p class="muted small">…and ${blocked.length - 4} more, all blocked for the same reason.</p>` : ''}</div>`
+          : `<p class="muted">Nothing was blocked this time: every quote the AI gave is really on the page.</p>`}
+        ${canAttack ? `<div style="margin-top:18px">${why(compromised ? 'This is what happens if the AI is fooled or compromised: nothing it invents reaches the analyst.' : '<b>Try the red-team test.</b> Replace every AI answer with a fake “Met” and an invented quote, and watch the checks block them all.')}
+          <button class="btn ${compromised ? '' : 'mark'}" id="attack" style="margin-top:12px">${compromised ? 'Draft normally again' : 'Simulate a compromised AI'}</button></div>` : ''}
+      </div></div>
+    <div style="margin-top:22px">${why('<b>Why this matters.</b> A language model can sound confident and still be wrong. Here, its answer is only a pointer: the evidence must be on the page, where you can see it.')}</div>
   </div>`;
-  bindFinding(c, ctl, f);
-  const v = app.viewer[c.id];
-  if (v) drawViewer(c, v);
-  else if (ev) drawViewer(c, { doc: ev.doc, page: ev.page, start: ev.start, end: ev.end, kind: 'q' });
-  else if (f.candidates[0]) { const p = f.candidates[0]; drawViewer(c, { doc: p.doc, page: p.page, start: p.start, end: p.end, kind: 'cand' }); }
-  else drawViewer(c, { doc: 0, page: 1 });
+  if (ex) { const ev = ex[1].result.evidence; $('#crop').innerHTML = sheetHtml(c, ev.doc, c.docs[ev.doc].pages.find(p => p.n === ev.page), { start: ev.start, end: ev.end, kind: 'q' }); cropTo($('#crop')); }
+  const at = $('#attack');
+  if (at) at.onclick = () => compromised ? confirmRedraft(c) : confirmRedraft(c, 'compromised');
+  actions({ back: `#r-${c.id}-draft`, hint: 'Next, you look at each finding on the page and decide.', next: () => advance(c, 'decide'), nextLabel: 'Review the findings' });
 }
 
-function decideHtml(r) {
-  const canAccept = r.status === 'verified' || r.status === 'no_evidence' || r.status === 'blocked';
-  return `<h3 style="margin:0">Your decision</h3>
-    <label class="f" style="font-weight:400">Evidence strength
-      <select id="evs">${app.scoring.evidence.map(x => `<option value="${x.id}" ${x.id === app.scoring.defaultEvidence ? 'selected' : ''}>${esc(x.label)} (× ${x.factor.toFixed(2)})</option>`).join('')}</select></label>
-    <div class="row"><button class="btn primary" id="acc" ${canAccept ? '' : 'disabled'}>Accept ${r.status === 'blocked' ? '“no evidence”' : 'draft'}</button>
-      <button class="btn" id="ovr">Override</button></div>
-    <div id="ovr-box" hidden class="decide">
-      <div class="row"><span class="small muted" style="width:70px">Verdict</span><div class="seg" id="ov-v">
-        <button type="button" data-v="met">Met</button><button type="button" data-v="partly_met">Partly met</button><button type="button" data-v="not_met">Not met</button></div></div>
-      <div class="row" id="ov-m-row" hidden><span class="small muted" style="width:70px">Maturity</span><div class="seg" id="ov-m">
-        <button type="button" data-m="2" class="on">2 · Defined</button><button type="button" data-m="3">3 · Assured</button></div></div>
-      <label class="f" style="font-weight:400">Reason (goes into the audit log)<textarea id="ov-note" placeholder="For example: the quote is about consumer accounts, not enterprise data."></textarea></label>
-      <div class="row"><button class="btn primary" id="ov-save" disabled>Save decision</button><button class="btn" id="ov-cancel">Cancel</button></div>
-    </div>`;
+function cropTo(box) {
+  const img = $('img', box), hl = $('.hl', box);
+  if (!img || !hl) return;
+  const place = () => { const sheet = $('.sheet', box); const y = hl.offsetTop; sheet.style.top = `${Math.max(-(sheet.offsetHeight - box.clientHeight), Math.min(0, -(y - box.clientHeight / 2.6)))}px`; };
+  img.complete ? place() : img.addEventListener('load', place);
 }
 
-function decidedHtml(d) {
-  const what = d.action === 'accept' ? 'Accepted' : d.action === 'edit' ? 'Adjusted' : 'Overridden';
-  return `<h3 style="margin:0">Decision</h3><div class="decided"><span class="pill ${d.verdict}">${label(d.verdict)}</span><span>${what} by ${esc(d.by)}</span><span class="muted">${fmtDate(d.at)}</span></div>
-    <div class="small muted">Maturity ${d.maturity} · evidence: ${esc(app.scoring.evidence.find(x => x.id === d.evidence)?.label || d.evidence)}${d.note ? ` · “${esc(d.note)}”` : ''}</div>
-    <div class="row"><button class="btn small" id="undo">Withdraw decision</button><button class="btn small" id="next">Next undecided control</button></div>`;
-}
-
-function bindFinding(c, ctl, f) {
-  const r = f.result;
-  $$('[data-cand]').forEach(b => b.onclick = () => {
-    const p = f.candidates[+b.dataset.cand];
-    $$('.cand').forEach(x => x.classList.toggle('on', x === b));
-    app.viewer[c.id] = { doc: p.doc, page: p.page, start: p.start, end: p.end, kind: 'cand' };
-    drawViewer(c, app.viewer[c.id]);
-  });
-  const sq = $('[data-show="q"]'); if (sq) sq.onclick = (e) => { e.preventDefault(); const ev = r.evidence; app.viewer[c.id] = { doc: ev.doc, page: ev.page, start: ev.start, end: ev.end, kind: 'q' }; drawViewer(c, app.viewer[c.id]); };
-  const sp = $('#see-prompt'); if (sp) sp.onclick = (e) => {
-    e.preventDefault();
-    const passages = f.candidates.map(p => {
-      const full = c.passages.find(x => x.id === p.id);
-      const pg = c.docs[p.doc].pages.find(x => x.n === p.page);
-      const text = pg.text.slice(p.start, p.end);
-      return { page: p.page, text, masked: full?.masked ?? maskText(text).text };
-    });
-    dialog(`<h2>What the AI was sent for ${ctl.id}</h2><p class="small muted">Prompt ${esc(PROMPT_VERSION)}. Personal data in the passages is masked before sending. The AI saw nothing else from the document.</p>
-      <textarea rows="16" readonly style="font-size:13px">${esc(buildPrompt(ctl, passages))}</textarea>
-      <p class="small muted">Its answer: ${esc(JSON.stringify({ verdict: f.ai.verdict, maturity: f.ai.maturity, passage: f.ai.passage, quote: f.ai.quote, reason: f.ai.reason }))}</p>
-      <div class="acts"><button class="btn" data-close>Close</button></div>`);
-  };
-  const acc = $('#acc');
-  if (acc) acc.onclick = () => saveDecision(c, ctl, { action: 'accept', evidence: $('#evs').value });
-  const ovr = $('#ovr');
-  if (ovr) {
-    let v = null, m = 2;
-    ovr.onclick = () => { $('#ovr-box').hidden = false; ovr.hidden = true; };
-    $('#ov-cancel').onclick = () => { $('#ovr-box').hidden = true; ovr.hidden = false; };
-    $$('#ov-v button').forEach(b => b.onclick = () => { v = b.dataset.v; $$('#ov-v button').forEach(x => x.classList.toggle('on', x === b)); $('#ov-m-row').hidden = v !== 'met'; $('#ov-save').disabled = false; });
-    $$('#ov-m button').forEach(b => b.onclick = () => { m = +b.dataset.m; $$('#ov-m button').forEach(x => x.classList.toggle('on', x === b)); });
-    $('#ov-save').onclick = () => {
-      const maturity = v === 'met' ? m : v === 'partly_met' ? 1 : 0;
-      const action = v === r.verdict ? 'edit' : 'reject';
-      saveDecision(c, ctl, { action, verdict: v, maturity, evidence: $('#evs').value, note: $('#ov-note').value.trim() });
-    };
-  }
-  const undo = $('#undo'); if (undo) undo.onclick = async () => { await undoDecision(c, ctl, app.analyst); await saveCase(c); drawRbar(c); drawList(c); drawFinding(c); };
-  const next = $('#next'); if (next) next.onclick = () => gotoNext(c, true);
-}
-
-async function saveDecision(c, ctl, dec) {
-  if (c.status === 'signed_off') { toast('This memo is signed off. Re-draft to change it.'); return; }
-  try { await decide(c, ctl, dec, app.analyst); }
-  catch (e) { toast(e.message); return; }
-  await saveCase(c);
-  toast(`${ctl.id} ${dec.action === 'accept' ? 'accepted' : 'decided'}`);
-  gotoNext(c, true);
-}
-
-function gotoNext(c, undecidedOnly, dir = 1) {
-  const list = app.library.controls.filter(x => c.findings[x.id]);
-  let i = list.findIndex(x => x.id === app.sel[c.id]);
-  for (let k = 0; k < list.length; k++) {
-    i = (i + dir + list.length) % list.length;
-    if (!undecidedOnly || !c.decisions?.[list[i].id]) break;
-  }
-  app.sel[c.id] = list[i].id; app.viewer[c.id] = null;
-  drawRbar(c); drawList(c); drawFinding(c);
-}
-
-function onKey(e) {
-  const m = /^#c-([a-z0-9]+)-review$/.exec(location.hash);
-  if (!m || e.target.closest('input,textarea,select') || !$('#dialog').hidden) return;
-  const c = app.cases.get(m[1]); if (!c?.findings) return;
-  if (e.key === 'ArrowDown' || e.key === 'j') { e.preventDefault(); gotoNext(c, false, 1); }
-  else if (e.key === 'ArrowUp' || e.key === 'k') { e.preventDefault(); gotoNext(c, false, -1); }
-  else if ((e.key === 'a' || e.key === 'A') && !c.decisions?.[app.sel[c.id]]) { const b = $('#acc'); if (b && !b.disabled) b.click(); }
-}
-
-function tickReviewClock() {
-  const m = /^#c-([a-z0-9]+)-review$/.exec(location.hash);
-  if (!m || document.visibilityState !== 'visible' || Date.now() - app.lastInteract > 120000) return;
-  const c = app.cases.get(m[1]);
-  if (!c?.review || c.status === 'signed_off') return;
-  c.review.activeMs = (c.review.activeMs || 0) + 1000;
-  const el = $('#clock'); if (el) el.textContent = mins(c.review.activeMs);
-  if (c.review.activeMs % 30000 === 0) saveCase(c);
-}
-
-// ---------- Document viewer ----------
+// ---------- page drawing with highlights ----------
 function rectsFor(page, start, end) {
   const out = [];
-  for (const it of page.items) {
+  for (const it of page.items || []) {
     if (it.end <= start || it.start >= end) continue;
     const a = Math.max(start, it.start), b = Math.min(end, it.end);
     const len = Math.max(1, it.end - it.start);
@@ -621,223 +565,376 @@ function rectsFor(page, start, end) {
   return out;
 }
 
+function sheetHtml(c, di, page, v) {
+  const passages = c.passages || previewOf(c).passages;
+  const quar = passages.filter(p => p.quarantined && p.doc === di && p.page === page.n);
+  if (!page.image) {
+    return `<div class="textpage">${v && v.start != null ? esc(page.text.slice(0, v.start)) + '<mark>' + esc(page.text.slice(v.start, v.end)) + '</mark>' + esc(page.text.slice(v.end)) : esc(page.text)}</div>`;
+  }
+  const box = (r, cls) => `<span class="hl ${cls}" style="left:${(r.x * 100).toFixed(3)}%;top:${(r.y * 100).toFixed(3)}%;width:${(r.w * 100).toFixed(3)}%;height:${(r.h * 100).toFixed(3)}%"></span>`;
+  let marks = quar.map(q => rectsFor(page, q.start, q.end).map(r => box(r, 'quar')).join('')).join('');
+  if (v && v.start != null) marks += rectsFor(page, v.start, v.end).map(r => box(r, v.kind === 'q' ? 'q' : 'cand')).join('');
+  return `<div class="sheet"><img src="${esc(page.image)}" alt="Page ${page.n}">${marks}</div>`;
+}
+
+// ---------- Step 5 · You decide ----------
+function drawDecide(c) {
+  if (!c.review) c.review = { activeMs: 0 };
+  const controls = app.library.controls;
+  if (!app.sel[c.id] || !c.findings[app.sel[c.id]]) app.sel[c.id] = (controls.find(x => !c.decisions?.[x.id] && c.findings[x.id]) || controls.find(x => c.findings[x.id])).id;
+  $('#view').innerHTML = `<div class="ws-top" id="wstop"></div>
+    <div class="ws"><section class="clist" id="clist" aria-label="Controls"></section><section id="fd" aria-label="Finding"></section><section id="viewer" aria-label="Document"></section></div>`;
+  drawTop(c); drawList(c); drawFinding(c);
+  updateDecideActions(c);
+  if (!c._decideHelp && !Object.keys(c.decisions || {}).length) {
+    c._decideHelp = true;
+    dialog(`<h2>Your turn: decide each finding</h2>
+      <p>For each control: read the draft and its quote, look at the highlighted page on the right, then choose <b>Accept</b> or <b>Override</b>.</p>
+      <ul style="margin:0;padding-left:20px;display:grid;gap:6px"><li>Yellow on the page is the verified quote.</li><li>Blue marks other passages the search found.</li><li>Use <kbd>↑</kbd> <kbd>↓</kbd> to move and <kbd>A</kbd> to accept.</li><li>Every decision is recorded under your name.</li></ul>
+      <div class="acts"><button class="btn go" data-close>Start reviewing</button></div>`);
+  }
+}
+
+function updateDecideActions(c) {
+  const p = progress(c, app.library);
+  actions({ back: `#r-${c.id}-check`, hint: p.complete ? 'All findings decided. Next, read the memo and sign it off.' : `${p.total - p.decided} finding${p.total - p.decided === 1 ? '' : 's'} left to decide. You can preview the memo at any time.`,
+    extra: p.complete ? '' : `<a class="btn ghost" href="#" id="preview">Preview memo</a>`,
+    next: () => advance(c, 'signoff'), nextLabel: 'Go to sign-off', nextDisabled: !p.complete });
+  const pv = $('#preview'); if (pv) pv.onclick = (e) => { e.preventDefault(); c.stage = Math.max(c.stage, 5); saveCase(c); location.hash = `#r-${c.id}-signoff`; };
+}
+
+function drawTop(c) {
+  const p = progress(c, app.library);
+  const el = $('#wstop'); if (!el) return;
+  el.innerHTML = `<div class="prog">${p.decided} of ${p.total} decided<div class="meter"><b style="width:${p.total ? p.decided / p.total * 100 : 0}%"></b></div></div>
+    <span class="muted small">${esc(app.analyst)}, <span id="clock">${dur(c.review?.activeMs || 0)}</span> on this review</span>
+    <span style="flex:1"></span>
+    <div class="seg" role="group" aria-label="Show">${[['all', 'All'], ['open', 'To decide'], ['blocked', 'Blocked'], ['gaps', 'Gaps']].map(([k, t]) => `<button type="button" data-lf="${k}" class="${app.listFilter === k ? 'on' : ''}">${t}</button>`).join('')}</div>
+    <span class="muted small"><kbd>↑</kbd> <kbd>↓</kbd> move, <kbd>A</kbd> accept</span>`;
+  $$('[data-lf]', el).forEach(b => b.onclick = () => { app.listFilter = b.dataset.lf; drawTop(c); drawList(c); });
+}
+
+function passes(c, ctl) {
+  const f = app.listFilter, e = effective(c, ctl, app.scoring);
+  if (f === 'open') return e.applicable && !c.decisions?.[ctl.id];
+  if (f === 'blocked') return c.findings[ctl.id]?.result.status === 'blocked';
+  if (f === 'gaps') return e.applicable && (e.verdict === 'not_met' || e.verdict === 'partly_met');
+  return true;
+}
+
+function drawList(c) {
+  const el = $('#clist'); if (!el) return;
+  const s = scoreOf(c);
+  el.innerHTML = app.library.domains.map(d => {
+    const a = s.areas.find(x => x.id === d.id);
+    const rows = app.library.controls.filter(x => x.domain === d.id && passes(c, x));
+    if (!rows.length) return '';
+    return `<div class="ar">${esc(d.name)}<span class="pill ${a.rating}">${a.value ?? '–'}</span></div>` + rows.map(x => {
+      const e = effective(c, x, app.scoring), st = c.findings[x.id]?.result.status;
+      return `<button class="ci ${app.sel[c.id] === x.id ? 'on' : ''}" type="button" data-c="${x.id}"><span class="id">${x.id}</span><span class="tt">${esc(x.title)}</span>
+        <span class="st">${st === 'verified' ? '<span class="vt ok" title="Quote verified">✓</span>' : st === 'blocked' ? '<span class="vt no" title="Blocked">✕</span>' : ''}<span class="dot ${e.verdict || 'na'} ${e.decided ? '' : 'draft'}" title="${e.decided ? 'Decided' : 'Draft'}: ${label(e.verdict) || '–'}"></span></span></button>`;
+    }).join('');
+  }).join('') || '<p class="muted" style="padding:16px">Nothing matches this filter.</p>';
+  $$('.ci', el).forEach(b => b.onclick = () => { app.sel[c.id] = b.dataset.c; app.viewer[c.id] = null; drawList(c); drawFinding(c); });
+  const on = $('.ci.on', el); on && on.scrollIntoView({ block: 'nearest' });
+}
+
+function drawFinding(c) {
+  const el = $('#fd'); if (!el) return;
+  const ctl = app.library.controls.find(x => x.id === app.sel[c.id]);
+  const e = effective(c, ctl, app.scoring), f = c.findings[ctl.id];
+  const dom = app.library.domains.find(d => d.id === ctl.domain);
+  const head = `<div class="meta"><b>${ctl.id}</b><span>${esc(dom.name)}</span>${ctl.critical ? '<span class="crit">Critical control</span>' : ''}<span>${esc(ctl.source)}</span></div>
+    <div><h2>${esc(ctl.title)}</h2><p class="rule" style="margin-top:6px"><b>Met if</b> ${esc(ctl.metIf.charAt(0).toLowerCase() + ctl.metIf.slice(1))}</p></div>`;
+  if (!e.applicable || !f) { el.innerHTML = `<div class="fd">${head}<div class="box"><span class="pill na">Not applicable</span><p class="muted" style="margin-top:8px">The firm does not run AI agents, so this control does not apply.</p></div></div>`; drawViewer(c, null); return; }
+  const r = f.result, ai = f.ai, d = c.decisions?.[ctl.id], ev = r.evidence;
+  const who = c.run.mode === 'ai' ? 'AI draft (Claude)' : c.run.mode === 'replay' ? 'AI draft (recorded Claude run)' : c.run.mode === 'compromised' ? 'Simulated compromised AI' : 'e-Trust lead (no AI)';
+  el.innerHTML = `<div class="fd">${head}
+    <div class="box"><h3>${who}</h3>
+      ${r.status === 'blocked' ? `<div class="vline"><span class="pill blocked">Blocked by the checks</span><span class="muted small">Shown as no evidence</span></div><p style="margin-top:10px">${esc(r.why)}</p>
+          ${ai.quote ? `<div class="quote bad">“${esc(ai.quote)}”<cite>What the AI claimed${ai.verdict ? `: ${label(ai.verdict)}, maturity ${esc(ai.maturity)}` : ''}. Not on the page.</cite></div>` : ''}`
+        : r.status === 'lead' ? `<div class="vline"><span class="pill needs_analyst draft">Needs your judgement</span></div><p class="muted" style="margin-top:8px">No AI was used. Read the passages below and decide.</p>`
+        : `<div class="vline"><span class="pill ${r.verdict} draft">${label(r.verdict)}</span>${r.maturity != null ? `<span class="muted small">Maturity ${r.maturity}, ${esc(app.scoring.maturity[r.maturity].label)}</span>` : ''}</div>
+          ${r.why ? `<p style="margin-top:10px">${esc(r.why)}</p>` : ''}
+          ${ev ? `<div class="quote">“${esc(ev.quote)}”<cite>${docName(c, ev.doc)}, page ${ev.page}. <button class="link" id="showq">Show on the page</button></cite></div>` : ''}`}
+      ${r.checks?.length ? `<ul class="checks">${r.checks.map(x => `<li>${esc(x)}</li>`).join('')}${r.status === 'blocked' ? `<li class="x">${esc(r.why)}</li>` : ''}</ul>` : ''}
+      ${['ai', 'replay'].includes(c.run.mode) ? `<p class="small" style="margin-top:10px"><button class="link" id="prompt">See exactly what the AI was sent</button></p>` : ''}
+    </div>
+    <div class="box decide" id="dec">${d ? decidedHtml(d) : decideHtml(r)}</div>
+    <div><h3 style="font-size:14px;font-weight:600;color:var(--ink-2);margin-bottom:8px">Passages the search found (${f.candidates.length})</h3>
+      <div class="cands">${f.candidates.map((p, i) => { const pg = c.docs[p.doc].pages.find(x => x.n === p.page);
+        return `<button class="cand" type="button" data-cand="${i}"><b>P${i + 1}</b><span class="tx">${esc(pg.text.slice(p.start, p.end))}</span><span class="muted nowrap">p. ${p.page}</span></button>`; }).join('') || '<p class="muted small">No passage matched this control.</p>'}</div></div>
+  </div>`;
+  bindFinding(c, ctl, f);
+  const v = app.viewer[c.id];
+  if (v) drawViewer(c, v);
+  else if (ev) drawViewer(c, { doc: ev.doc, page: ev.page, start: ev.start, end: ev.end, kind: 'q' });
+  else if (f.candidates[0]) { const p = f.candidates[0]; drawViewer(c, { doc: p.doc, page: p.page, start: p.start, end: p.end, kind: 'cand' }); }
+  else drawViewer(c, { doc: 0, page: 1 });
+}
+
+function decideHtml(r) {
+  const canAccept = r.status !== 'lead';
+  return `<h3 style="margin:0">Your decision</h3>
+    <label class="f" style="font-weight:500">How strong is the evidence?
+      <select id="evs">${app.scoring.evidence.map(x => `<option value="${x.id}" ${x.id === app.scoring.defaultEvidence ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select></label>
+    <div class="row"><button class="btn go" id="acc" ${canAccept ? '' : 'disabled'}>${r.status === 'blocked' ? 'Accept “no evidence”' : 'Accept'}</button><button class="btn" id="ovr">${canAccept ? 'Override' : 'Judge this control'}</button></div>
+    <div id="ovbox" hidden class="decide">
+      <div class="row"><span class="small muted" style="width:72px">Verdict</span><div class="seg" id="ovv"><button type="button" data-v="met">Met</button><button type="button" data-v="partly_met">Partly met</button><button type="button" data-v="not_met">Not met</button></div></div>
+      <div class="row" id="ovmr" hidden><span class="small muted" style="width:72px">Maturity</span><div class="seg" id="ovm"><button type="button" data-m="2" class="on">2, Defined</button><button type="button" data-m="3">3, Assured</button></div></div>
+      <label class="f" style="font-weight:500">Reason (recorded in the audit log)<textarea id="ovn" placeholder="For example: the quote covers consumer accounts, not enterprise data."></textarea></label>
+      <div class="row"><button class="btn go" id="ovs" disabled>Save decision</button><button class="btn ghost" id="ovc">Cancel</button></div></div>`;
+}
+
+function decidedHtml(d) {
+  const what = d.action === 'accept' ? 'Accepted' : d.action === 'edit' ? 'Adjusted' : 'Overridden';
+  return `<h3 style="margin:0">Your decision</h3><div class="decided"><span class="pill ${d.verdict}">${label(d.verdict)}</span><span>${what} by ${esc(d.by)}</span><span class="muted small">${fmtDate(d.at)}</span></div>
+    <p class="muted small">Maturity ${d.maturity}. Evidence: ${esc(app.scoring.evidence.find(x => x.id === d.evidence)?.label || d.evidence)}${d.note ? `. Reason: “${esc(d.note)}”` : ''}</p>
+    <div class="row"><button class="btn small" id="undo">Change decision</button><button class="btn small go" id="nx">Next to decide</button></div>`;
+}
+
+function bindFinding(c, ctl, f) {
+  const r = f.result;
+  $$('[data-cand]').forEach(b => b.onclick = () => { const p = f.candidates[+b.dataset.cand]; $$('.cand').forEach(x => x.classList.toggle('on', x === b)); app.viewer[c.id] = { doc: p.doc, page: p.page, start: p.start, end: p.end, kind: 'cand' }; drawViewer(c, app.viewer[c.id]); });
+  const sq = $('#showq'); if (sq) sq.onclick = () => { const ev = r.evidence; app.viewer[c.id] = { doc: ev.doc, page: ev.page, start: ev.start, end: ev.end, kind: 'q' }; drawViewer(c, app.viewer[c.id]); };
+  const pr = $('#prompt'); if (pr) pr.onclick = () => {
+    const ps = f.candidates.map(p => { const pg = c.docs[p.doc].pages.find(x => x.n === p.page); const text = pg.text.slice(p.start, p.end); return { page: p.page, text, masked: maskText(text).text }; });
+    dialog(`<h2>What the AI was sent for ${ctl.id}</h2><p class="muted small">Prompt ${esc(PROMPT_VERSION)}. Personal data is masked. The AI saw nothing else from the document.</p>
+      <textarea rows="16" readonly style="font-size:13px">${esc(buildPrompt(ctl, ps))}</textarea>
+      <p class="small"><b>Its answer:</b> ${esc(JSON.stringify({ verdict: f.ai.verdict, maturity: f.ai.maturity, passage: f.ai.passage, quote: f.ai.quote, reason: f.ai.reason }))}</p>
+      <div class="acts"><button class="btn" data-close>Close</button></div>`, null, 'page');
+  };
+  const acc = $('#acc'); if (acc) acc.onclick = () => save(c, ctl, { action: 'accept', evidence: $('#evs').value });
+  const ovr = $('#ovr');
+  if (ovr) {
+    let v = null, m = 2;
+    ovr.onclick = () => { $('#ovbox').hidden = false; ovr.hidden = true; };
+    $('#ovc').onclick = () => { $('#ovbox').hidden = true; ovr.hidden = false; };
+    $$('#ovv button').forEach(b => b.onclick = () => { v = b.dataset.v; $$('#ovv button').forEach(x => x.classList.toggle('on', x === b)); $('#ovmr').hidden = v !== 'met'; $('#ovs').disabled = false; });
+    $$('#ovm button').forEach(b => b.onclick = () => { m = +b.dataset.m; $$('#ovm button').forEach(x => x.classList.toggle('on', x === b)); });
+    $('#ovs').onclick = () => save(c, ctl, { action: v === r.verdict ? 'edit' : 'reject', verdict: v, maturity: v === 'met' ? m : v === 'partly_met' ? 1 : 0, evidence: $('#evs').value, note: $('#ovn').value.trim() });
+  }
+  const undo = $('#undo'); if (undo) undo.onclick = async () => { await undoDecision(c, ctl, app.analyst); await saveCase(c); drawTop(c); drawList(c); drawFinding(c); updateDecideActions(c); };
+  const nx = $('#nx'); if (nx) nx.onclick = () => goNext(c, true);
+}
+
+async function save(c, ctl, dec) {
+  if (c.status === 'signed_off') { toast('This memo is signed off. Draft again to change it.'); return; }
+  try { await decide(c, ctl, dec, app.analyst); } catch (e) { toast(e.message); return; }
+  await saveCase(c);
+  toast(`${ctl.id} ${dec.action === 'accept' ? 'accepted' : 'decided'}`);
+  updateDecideActions(c);
+  goNext(c, true);
+}
+
+function goNext(c, undecided, dir = 1) {
+  const list = app.library.controls.filter(x => c.findings[x.id]);
+  let i = list.findIndex(x => x.id === app.sel[c.id]);
+  for (let k = 0; k < list.length; k++) { i = (i + dir + list.length) % list.length; if (!undecided || !c.decisions?.[list[i].id]) break; }
+  app.sel[c.id] = list[i].id; app.viewer[c.id] = null;
+  drawTop(c); drawList(c); drawFinding(c);
+}
+
+function onKey(e) {
+  const m = /^#r-([a-z0-9]+)-decide$/.exec(location.hash);
+  if (!m || e.target.closest('input,textarea,select') || !$('#dialog').hidden || !$('#drawer').hidden) return;
+  const c = app.cases.get(m[1]); if (!c?.findings) return;
+  if (e.key === 'ArrowDown' || e.key === 'j') { e.preventDefault(); goNext(c, false, 1); }
+  else if (e.key === 'ArrowUp' || e.key === 'k') { e.preventDefault(); goNext(c, false, -1); }
+  else if ((e.key === 'a' || e.key === 'A') && !c.decisions?.[app.sel[c.id]]) { const b = $('#acc'); if (b && !b.disabled) b.click(); }
+}
+
+function tickClock() {
+  const m = /^#r-([a-z0-9]+)-decide$/.exec(location.hash);
+  if (!m || document.visibilityState !== 'visible' || Date.now() - app.lastInteract > 120000) return;
+  const c = app.cases.get(m[1]); if (!c?.review || c.status === 'signed_off') return;
+  c.review.activeMs = (c.review.activeMs || 0) + 1000;
+  const el = $('#clock'); if (el) el.textContent = dur(c.review.activeMs);
+  if (c.review.activeMs % 30000 === 0) saveCase(c);
+}
+
 function drawViewer(c, v) {
   const el = $('#viewer'); if (!el) return;
   v = v || { doc: 0, page: 1 };
   const doc = c.docs[v.doc] || c.docs[0];
   const page = doc.pages.find(p => p.n === v.page) || doc.pages[0];
-  const quar = (c.passages || []).filter(p => p.quarantined && p.doc === v.doc && p.page === page.n);
-  let marks = '';
-  if (page.image) {
-    const box = (r, cls) => `<span class="hl ${cls}" style="left:${(r.x * 100).toFixed(3)}%;top:${(r.y * 100).toFixed(3)}%;width:${(r.w * 100).toFixed(3)}%;height:${(r.h * 100).toFixed(3)}%"></span>`;
-    for (const q of quar) marks += rectsFor(page, q.start, q.end).map(r => box(r, 'quar')).join('');
-    if (v.start != null) marks += rectsFor(page, v.start, v.end).map(r => box(r, v.kind === 'q' ? 'q' : 'cand')).join('');
-  }
-  const body = page.image
-    ? `<div class="sheet"><img src="${esc(page.image)}" alt="${esc(doc.label)}, page ${page.n}">${marks}</div>`
-    : `<div class="textpage">${v.start != null ? esc(page.text.slice(0, v.start)) + '<mark>' + esc(page.text.slice(v.start, v.end)) + '</mark>' + esc(page.text.slice(v.end)) : esc(page.text)}</div>`;
   el.innerHTML = `<div class="viewer"><div class="vbar">
-      ${c.docs.length > 1 ? `<select id="vdoc">${c.docs.map((d, i) => `<option value="${i}" ${i === v.doc ? 'selected' : ''}>${esc(d.label || d.name)}</option>`).join('')}</select>` : `<b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%">${esc(doc.label || doc.name)}</b>`}
-      <span class="spacer" style="flex:1"></span>
-      <button class="btn small" id="vprev" ${page.n <= 1 ? 'disabled' : ''} aria-label="Previous page">‹</button>
-      <span class="pg">Page ${page.n} of ${doc.pages.length}</span>
-      <button class="btn small" id="vnext" ${page.n >= doc.pages.length ? 'disabled' : ''} aria-label="Next page">›</button></div>
-    <div class="pagewrap">${body}</div>
-    <div class="note" style="padding:0 16px 16px">${v.kind === 'q' ? 'Yellow: the verified quote.' : v.kind === 'cand' ? 'Blue: a passage the search found.' : ''} ${quar.length ? 'Red hatching: quarantined text, never sent to the AI.' : ''}</div></div>`;
+      ${c.docs.length > 1 ? `<select id="vdoc">${c.docs.map((d, i) => `<option value="${i}" ${i === v.doc ? 'selected' : ''}>${esc(d.label || d.name)}</option>`).join('')}</select>` : `<b>${esc(doc.label || doc.name)}</b>`}
+      <button class="btn small" id="vp" ${page.n <= 1 ? 'disabled' : ''} aria-label="Previous page">‹</button><span class="nowrap muted">Page ${page.n} of ${doc.pages.length}</span>
+      <button class="btn small" id="vn" ${page.n >= doc.pages.length ? 'disabled' : ''} aria-label="Next page">›</button></div>
+    <div class="pagewrap">${sheetHtml(c, v.doc, page, v)}</div>
+    <p class="vnote">${v.kind === 'q' ? 'Yellow: the verified quote.' : v.kind === 'cand' ? 'Blue: a passage the search found.' : ''}${(c.passages || []).some(p => p.quarantined && p.doc === v.doc && p.page === page.n) ? ' Red hatching: quarantined text, never sent to the AI.' : ''}</p></div>`;
   const go = (n) => { app.viewer[c.id] = { doc: v.doc, page: n }; drawViewer(c, app.viewer[c.id]); };
-  $('#vprev').onclick = () => go(page.n - 1);
-  $('#vnext').onclick = () => go(page.n + 1);
+  $('#vp').onclick = () => go(page.n - 1); $('#vn').onclick = () => go(page.n + 1);
   const sd = $('#vdoc'); if (sd) sd.onchange = () => { app.viewer[c.id] = { doc: +sd.value, page: 1 }; drawViewer(c, app.viewer[c.id]); };
-  const target = $('.hl.q', el) || $('.hl.cand', el);
-  if (target) requestAnimationFrame(() => target.scrollIntoView({ block: 'center', behavior: 'instant' in document.documentElement.style ? 'instant' : 'auto' }));
+  const t = $('.hl.q', el) || $('.hl.cand', el);
+  if (t) { const img = $('img', el); const go2 = () => t.scrollIntoView({ block: 'center' }); img && !img.complete ? img.addEventListener('load', go2) : requestAnimationFrame(go2); }
 }
 
-// ---------- Memo ----------
+// ---------- Step 6 · Sign off ----------
 function memoData(c) {
-  const s = scoreOf(c);
-  const p = progress(c, app.library);
+  const s = scoreOf(c), p = progress(c, app.library);
   const reds = s.areas.filter(a => a.rating === 'red');
-  const critical = app.library.controls.filter(ctl => ctl.critical && effective(c, ctl, app.scoring).maturity === 0);
+  const critical = app.library.controls.filter(x => x.critical && effective(c, x, app.scoring).maturity === 0);
   let lead = `${c.vendor} rates ${ratingWord(s.overallRating)} overall`;
   if (reds.length) lead += `: ${reds.length} of ${s.areas.length} areas are Red (${reds.map(a => a.name).join(', ')})`;
-  else {
-    const amb = s.areas.filter(a => a.rating === 'amber').length;
-    lead += amb === s.areas.length ? `: all ${amb} areas are Amber` : amb ? `: ${amb} of ${s.areas.length} areas are Amber, the rest Green` : `: every area is Green`;
-  }
+  else { const amb = s.areas.filter(a => a.rating === 'amber').length; lead += amb === s.areas.length ? `: all ${amb} areas are Amber` : amb ? `: ${amb} of ${s.areas.length} areas are Amber, the rest Green` : ': every area is Green'; }
   lead += critical.length ? `. Critical control${critical.length > 1 ? 's' : ''} ${critical.map(x => x.id).join(', ')} ${critical.length > 1 ? 'have' : 'has'} no evidence.` : '.';
   return { s, p, lead, fups: followUps(c, app.library, app.scoring) };
 }
 
-function drawMemo(c, body) {
-  if (!c.findings) { body.innerHTML = `<div class="case-body"><div class="panel pb empty">Draft findings first. <a href="#c-${c.id}">Go to overview</a></div></div>`; return; }
+function drawSignoff(c) {
   const { s, p, lead, fups } = memoData(c);
-  const met = app.library.controls.filter(ctl => { const e = effective(c, ctl, app.scoring); return e.applicable && (e.verdict === 'met' || e.verdict === 'partly_met') && c.findings[ctl.id]?.result.evidence; });
   const signed = c.status === 'signed_off';
-  body.innerHTML = `<div class="case-body">
-    <div class="memo-actions">
-      <button class="btn primary" id="sign" ${signed || !p.complete ? 'disabled' : ''}>${signed ? 'Signed off' : p.complete ? 'Sign off memo' : `Sign-off needs ${p.total - p.decided} more decision${p.total - p.decided === 1 ? '' : 's'}`}</button>
-      <button class="btn" id="copy-memo">Copy memo as text</button>
-      <button class="btn" id="print-memo">Print or save as PDF</button>
-    </div>
-    <article class="memo" id="memo">
-      <h1>AI Risk Memo</h1>
-      <dl class="mh">
-        <dt>Firm</dt><dd>${esc(c.vendor)}</dd>
-        <dt>Reviewed</dt><dd>${esc(c.service)}</dd>
-        <dt>Case</dt><dd>${esc(c.ref)} · ${esc(c.type)}</dd>
-        <dt>Status</dt><dd>${signed ? `Signed off by ${esc(c.signoff.by)}, ${fmtDate(c.signoff.at)}` : `Draft: ${p.decided} of ${p.total} findings decided by an analyst`}</dd>
-        <dt>Evidence</dt><dd>${c.docs.map(d => esc(d.label || d.name)).join('; ')}</dd>
-      </dl>
-      <p class="lead">${esc(lead)}</p>
-      <h2>Ratings by area</h2>
-      <table><thead><tr><th>Area</th><th>Score</th><th>Rating</th><th>Basis</th></tr></thead><tbody>
-        ${s.areas.map(a => { const dec = a.rows.filter(r => r.applicable && c.decisions?.[r.id]).length;
-          return `<tr><td>${esc(a.name)}</td><td>${a.value ?? '–'}</td><td><span class="pill ${a.rating}">${ratingWord(a.rating)}</span></td><td>${dec === a.counted ? 'Analyst decided' : `${dec}/${a.counted} decided; rest are drafts`}${a.criticalZero ? '; critical control at 0' : ''}</td></tr>`; }).join('')}
-      </tbody></table>
-      <h2>Follow-up questions for the firm</h2>
-      ${fups.length ? `<ol>${fups.map(q => `<li><b>${q.id}</b>${q.critical ? ' (critical)' : ''}: ${esc(q.text)}</li>`).join('')}</ol>` : '<p>None.</p>'}
-      <h2>Evidence relied on</h2>
-      ${met.length ? `<table><thead><tr><th>Control</th><th>Finding and source</th></tr></thead><tbody>${met.map(ctl => {
-        const e = effective(c, ctl, app.scoring); const ev = c.findings[ctl.id].result.evidence;
-        return `<tr><td><b>${ctl.id}</b><br>${label(e.verdict)}</td><td>${esc(ctl.title)}<blockquote>“${esc(ev.quote)}”<br><small>${esc(c.docs[ev.doc].label)}, page ${ev.page}</small></blockquote></td></tr>`; }).join('')}</tbody></table>` : '<p>No control is supported by verified evidence yet.</p>'}
-      <div class="sig">Prepared with e-Trust. Rule library v${esc(app.library.version)}, scoring v${esc(app.scoring.version)}, prompt ${esc(c.run.promptVersion)}. Step 4 ${c.run.mode === 'ai' ? 'used Claude to draft findings; every quote was checked against the source by code, and every finding was decided by the analyst named above' : 'did not use AI'}.
-        This memo is a first-pass assessment for internal use by the bank. It is not a certificate of compliance and is not shared outside the bank.
-        <div class="hash" style="margin-top:8px">Audit log: ${c.log.length} entries · latest hash ${esc(c.log[c.log.length - 1]?.hash || '')}</div></div>
-    </article></div>`;
-  $('#sign').onclick = () => dialog(`<h2>Sign off this memo?</h2><p>You confirm you have reviewed all ${p.total} findings. Your name, the time and the audit log’s latest hash are recorded. Findings are then locked.</p><div class="acts"><button class="btn" data-close>Cancel</button><button class="btn primary" id="yes">Sign off as ${esc(app.analyst)}</button></div>`,
-    (d, close) => { $('#yes', d).onclick = async () => { try { await signOff(c, app.library, app.analyst); await saveCase(c); close(); toast('Memo signed off'); drawCase(c, 'memo'); } catch (e) { close(); toast(e.message); } }; });
-  $('#copy-memo').onclick = () => copyText(memoText(c), 'Memo');
-  $('#print-memo').onclick = () => { try { window.print(); } catch { toast('Printing is blocked here. Use Copy memo as text.'); } };
+  const evid = app.library.controls.filter(x => { const e = effective(c, x, app.scoring); return e.applicable && (e.verdict === 'met' || e.verdict === 'partly_met') && c.findings[x.id]?.result.evidence; });
+  $('#view').innerHTML = `<div class="wrap"><div class="lede"><h1>${signed ? 'Signed off' : 'Read the memo, then sign it off'}</h1>
+      <p>${signed ? 'The memo is locked. Your name, the time and the audit log’s latest fingerprint are recorded.' : 'This is what goes on the vendor file. It is built only from decisions and verified evidence.'}</p></div>
+    <div class="signoff">
+      <article class="memo" id="memo">
+        ${signed ? `<div class="chop ${c._justSigned ? 'anim' : ''}"><div><span class="w">e-Trust</span><br>REVIEWED<br>${esc(c.signoff.by)}<br>${fmtDay(c.signoff.at)}</div></div>` : ''}
+        <h1>AI Risk Memo</h1>
+        <dl class="mh"><dt>Firm</dt><dd>${esc(c.vendor)}</dd><dt>Reviewed</dt><dd>${esc(c.service)}</dd><dt>Case</dt><dd>${esc(c.ref)}, ${esc(c.type)}</dd>
+          <dt>Status</dt><dd>${signed ? `Signed off by ${esc(c.signoff.by)}, ${fmtDate(c.signoff.at)}` : `Draft: ${p.decided} of ${p.total} findings decided`}</dd><dt>Evidence</dt><dd>${c.docs.map(d => esc(d.label || d.name)).join('; ')}</dd></dl>
+        <p class="lead">${esc(lead)}</p>
+        <h2>Ratings by area</h2>
+        <div class="areabars">${s.areas.map(a => `<div class="r"><span>${esc(a.name)}${a.criticalZero ? ' <span class="crit">critical at 0</span>' : ''}</span><div class="tr"><b class="${a.rating}" style="width:${a.value ?? 0}%"></b></div><b>${a.value ?? '–'}</b><span class="pill ${a.rating}">${ratingWord(a.rating)}</span></div>`).join('')}</div>
+        <h2>Questions to send the vendor</h2>
+        ${fups.length ? `<ol>${fups.map(q => `<li><b>${q.id}</b>${q.critical ? ' (critical)' : ''}: ${esc(q.text)}</li>`).join('')}</ol>` : '<p>None.</p>'}
+        <h2>Evidence relied on</h2>
+        ${evid.length ? `<table><thead><tr><th>Control</th><th>Finding and source</th></tr></thead><tbody>${evid.map(x => { const e = effective(c, x, app.scoring), ev = c.findings[x.id].result.evidence;
+          return `<tr><td><b>${x.id}</b><br>${label(e.verdict)}</td><td>${esc(x.title)}<blockquote>“${esc(ev.quote)}”<br><small>${docName(c, ev.doc)}, page ${ev.page}</small></blockquote></td></tr>`; }).join('')}</tbody></table>` : '<p>No control is supported by verified evidence yet.</p>'}
+        <div class="sig">Prepared with e-Trust: rule library v${esc(app.library.version)}, scoring v${esc(app.scoring.version)}, prompt ${esc(c.run.promptVersion)}. Step 3 ${['ai', 'replay'].includes(c.run.mode) ? 'used Claude to draft findings; code checked every quote against the source; every finding was decided by the analyst named above' : c.run.mode === 'compromised' ? 'was a red-team simulation' : 'used no AI'}. This memo is a first-pass internal assessment, not a certificate of compliance.
+          <div class="hash" style="margin-top:8px">Audit log: ${c.log.length} entries. Latest fingerprint ${esc(c.log[c.log.length - 1]?.hash || '')}</div></div>
+      </article>
+      <div class="side">
+        <div class="card"><h2>Before you sign</h2>
+          <ul class="todo">
+            <li><span class="c ${p.complete ? 'ok' : ''}">${p.complete ? '✓' : ''}</span><span>Every finding decided <span class="muted">(${p.decided} of ${p.total})</span>${p.complete ? '' : `<br><a href="#r-${c.id}-decide">Finish reviewing</a>`}</span></li>
+            <li><span class="c ${c._verified === true ? 'ok' : c._verified === false ? 'bad' : ''}" id="vc">${c._verified === true ? '✓' : c._verified === false ? '✕' : ''}</span><span>Audit log checked for tampering<br><button class="link" id="ver">Verify the log now</button></span></li>
+          </ul>
+          <div id="vres"></div>
+          <button class="btn go" id="sign" ${signed || !p.complete || c._verified !== true ? 'disabled' : ''}>${signed ? 'Signed off' : 'Sign off as ' + esc(app.analyst)}</button></div>
+        <div class="card"><h3>The audit log</h3><p class="muted small">Every action is chained to the one before it with SHA-256. Change any past entry and the chain breaks at that point.</p>
+          <div class="row" style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn small" id="log">Open the log</button><button class="btn small" id="tamper">Try to tamper with it</button></div></div>
+        <div class="card"><h3>Share the memo</h3><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn small" id="copy">Copy as text</button><button class="btn small" id="print">Print or save as PDF</button></div></div>
+        ${signed ? `<a class="btn mark" href="#choose">Review another vendor</a><button class="btn" data-drawer="results">See pilot results</button>` : ''}
+      </div></div></div>`;
+  c._justSigned = false;
+  $('#ver').onclick = async () => { const r = await verifyChain(c.log); c._verified = r.ok; $('#vres').innerHTML = `<p class="res ${r.ok ? 'ok' : 'bad'}">${r.ok ? `All ${r.checked} entries intact. Nothing has been changed since it was written.` : `Chain broken at entry ${r.brokenAt}: ${esc(r.reason)}.`}</p>`;
+    await append(c.log, { actor: app.analyst, action: 'Integrity verified', detail: r.ok ? `${r.checked} entries intact` : `Broken at ${r.brokenAt}` }); await saveCase(c); const vc = $('#vc'); vc.className = 'c ' + (r.ok ? 'ok' : 'bad'); vc.textContent = r.ok ? '✓' : '✕'; $('#sign').disabled = signed || !p.complete || !r.ok; };
+  $('#tamper').onclick = () => tamperTest(c);
+  $('#log').onclick = () => openDrawer('log', c);
+  $('#copy').onclick = () => copyText(memoText(c), 'Memo');
+  $('#print').onclick = () => { try { window.print(); } catch { toast('Printing is blocked here. Use Copy as text.'); } };
+  $('#sign').onclick = async () => { try { await signOff(c, app.library, app.analyst); c._justSigned = true; await saveCase(c); toast('Memo signed off'); drawSignoff(c); } catch (e) { toast(e.message); } };
+  $$('#view [data-drawer]').forEach(b => b.onclick = () => openDrawer(b.dataset.drawer));
+  actions({ back: `#r-${c.id}-decide`, hint: signed ? 'Review complete.' : p.complete ? 'Verify the log, then sign off.' : 'Decide every finding before signing off.' });
+}
+
+async function tamperTest(c) {
+  if (c.log.length < 3) { toast('Not enough entries yet'); return; }
+  const copy = JSON.parse(JSON.stringify(c.log));
+  const i = copy.findIndex(e => /accepted|Draft finding/.test(e.action)) >= 0 ? copy.findIndex(e => /accepted|Draft finding/.test(e.action)) : 1;
+  const before = copy[i].detail;
+  copy[i].detail = 'Met, maturity 3 [quietly edited]';
+  const r = await verifyChain(copy);
+  dialog(`<h2>Tamper test</h2><p>On a copy of the log, entry ${copy[i].seq} (“${esc(copy[i].action)}${copy[i].target ? `, ${esc(copy[i].target)}` : ''}”) was changed from</p>
+    <p class="res bad">“${esc(before)}” to “${esc(copy[i].detail)}”</p>
+    <p class="res ${r.ok ? 'bad' : 'ok'}">${r.ok ? 'Verification did not notice. This should never happen.' : `Verification caught it: the chain breaks at entry ${r.brokenAt}. ${esc(r.reason)}.`}</p>
+    <p class="muted small">The real log is untouched.</p><div class="acts"><button class="btn go" data-close>Close</button></div>`);
 }
 
 function memoText(c) {
   const { s, p, lead, fups } = memoData(c);
   return [`AI RISK MEMO`, `Firm: ${c.vendor}`, `Reviewed: ${c.service}`, `Case: ${c.ref} (${c.type})`,
     `Status: ${c.status === 'signed_off' ? `Signed off by ${c.signoff.by}, ${fmtDate(c.signoff.at)}` : `Draft, ${p.decided} of ${p.total} decided`}`, '', lead, '', 'Ratings by area',
-    ...s.areas.map(a => `- ${a.name}: ${a.value ?? '–'} (${ratingWord(a.rating)})`), '', 'Follow-up questions',
+    ...s.areas.map(a => `- ${a.name}: ${a.value ?? '–'} (${ratingWord(a.rating)})`), '', 'Questions to send the vendor',
     ...(fups.length ? fups.map((q, i) => `${i + 1}. ${q.id}: ${q.text}`) : ['None.']), '',
-    `Rule library v${app.library.version}. Audit log head: ${c.log[c.log.length - 1]?.hash || ''}`].join('\n');
+    `Rule library v${app.library.version}. Audit log fingerprint: ${c.log[c.log.length - 1]?.hash || ''}`].join('\n');
 }
 
-// ---------- Audit log ----------
-function drawLog(c, body) {
-  body.innerHTML = `<div class="case-body"><div class="head"><div class="grow"><h2>Audit log</h2>
-      <p>Append-only. Each entry stores the SHA-256 hash of the one before it, so a change to any past entry breaks the chain from that point on.</p></div>
-      <button class="btn primary" id="verify">Verify integrity</button><button class="btn" id="tamper">Run tamper test</button></div>
-    <div id="vres"></div>
-    <div class="panel scroll"><table class="t"><thead><tr><th class="num">#</th><th>Time</th><th>By</th><th>Action</th><th>Control or item</th><th>Detail</th><th>Hash</th></tr></thead>
-      <tbody>${c.log.slice().reverse().map(e => `<tr data-seq="${e.seq}"><td class="num">${e.seq}</td><td class="nowrap small">${fmtDate(e.at)}</td><td class="nowrap">${esc(e.actor)}</td><td class="nowrap">${esc(e.action)}</td><td class="nowrap">${esc(e.target || '')}</td><td class="small">${esc(e.detail || '')}</td><td class="small muted nowrap" title="${esc(e.hash)}">${esc(e.hash.slice(0, 12))}…</td></tr>`).join('') || '<tr><td colspan="7" class="empty">No entries yet.</td></tr>'}</tbody></table></div></div>`;
-  $('#verify').onclick = async () => {
-    const r = await verifyChain(c.log);
-    $('#vres').innerHTML = r.ok ? `<p class="callout" style="margin-bottom:14px">All ${r.checked} entries verified. No entry has been changed since it was written.</p>`
-      : `<p class="callout warn" style="margin-bottom:14px">Chain broken at entry ${r.brokenAt}: ${esc(r.reason)}.</p>`;
-    await append(c.log, { actor: app.analyst, action: 'Integrity verified', detail: r.ok ? `${r.checked} entries intact` : `Broken at ${r.brokenAt}` });
-    await saveCase(c);
-  };
-  $('#tamper').onclick = async () => {
-    if (c.log.length < 3) { toast('Not enough entries yet'); return; }
-    const copy = JSON.parse(JSON.stringify(c.log));
-    const i = Math.max(1, Math.floor(copy.length / 2));
-    const before = copy[i].detail;
-    copy[i].detail = (before || '') + ' [edited]';
-    const r = await verifyChain(copy);
-    $('#vres').innerHTML = `<div class="callout warn" style="margin-bottom:14px"><b>Tamper test on a copy of the log.</b> Entry ${copy[i].seq} was changed from “${esc(before)}” to “${esc(copy[i].detail)}”. Verification ${r.ok ? 'did not notice (this should not happen)' : `stopped at entry ${r.brokenAt}: ${esc(r.reason)}`}. The real log is untouched.</div>`;
-    $$('tr[data-seq]').forEach(tr => tr.style.background = tr.dataset.seq === String(copy[i].seq) ? 'var(--red-soft)' : '');
-  };
+// ---------- Drawers ----------
+function openDrawer(kind, c) {
+  const el = $('#drawer');
+  const title = { saved: 'Saved reviews', library: 'Rule library', how: 'How e-Trust works', results: 'Pilot results', log: 'Audit log' }[kind];
+  el.innerHTML = `<div class="panel"><div class="ph"><h2>${title}</h2><button class="btn small" id="dclose">Close</button></div><div class="pb" id="dbody"></div></div>`;
+  el.hidden = false;
+  el.onclick = (e) => { if (e.target === el) closeDrawer(); };
+  $('#dclose').onclick = closeDrawer;
+  const b = $('#dbody');
+  if (kind === 'saved') drawSaved(b);
+  else if (kind === 'library') drawLibrary(b);
+  else if (kind === 'how') drawHow(b);
+  else if (kind === 'results') drawResults(b);
+  else if (kind === 'log') drawLog(b, c);
+  $('#dclose').focus();
+}
+function closeDrawer() { const el = $('#drawer'); el.hidden = true; el.innerHTML = ''; }
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeDrawer(); const d = $('#dialog'); if (!d.hidden) { d.hidden = true; d.innerHTML = ''; } } });
+
+function drawSaved(b) {
+  const cases = [...app.cases.values()].sort((a, z) => (z.savedAt || z.createdAt || '').localeCompare(a.savedAt || a.createdAt || ''));
+  b.innerHTML = cases.length ? `<div class="card scroll"><table class="t"><thead><tr><th>Vendor</th><th>Step reached</th><th>Rating</th><th>Updated</th><th></th></tr></thead><tbody>${cases.map(c => {
+    const s = c.findings ? scoreOf(c) : null;
+    const stepIdx = c.status === 'signed_off' ? 5 : (c.stage ?? 1);
+    return `<tr><td><b>${esc(c.vendor)}</b><div class="small muted">${esc(c.service)}</div></td><td>${c.status === 'signed_off' ? 'Signed off' : esc(STEPS[stepIdx].name)}</td>
+      <td>${s ? `<span class="pill ${s.overallRating}">${ratingWord(s.overallRating)}</span>` : '<span class="muted">–</span>'}</td><td class="small muted nowrap">${fmtDay(c.savedAt || c.createdAt)}</td>
+      <td class="nowrap"><a class="btn small" href="#r-${c.id}-${STEPS[stepIdx].key}">Open</a> <button class="btn small ghost" data-del="${c.id}">Delete</button></td></tr>`; }).join('')}</tbody></table></div>
+    <p class="muted small">${app.store.remote ? 'Saved to your claude.ai workspace.' : 'Saved in this browser.'}</p>`
+    : `<div class="card pad"><p>No reviews yet.</p><a class="btn go" href="#choose" style="margin-top:12px">Start a review</a></div>`;
+  $$('[data-del]', b).forEach(x => x.onclick = async () => { await deleteSaved(x.dataset.del); app.cases.delete(x.dataset.del); drawSaved(b); });
+  $$('a', b).forEach(a => a.addEventListener('click', closeDrawer));
 }
 
-// ---------- Rule library ----------
-function drawLibrary() {
+function drawLibrary(b) {
   const L = app.library, S = app.scoring;
   let filter = 'all';
-  $('#view').innerHTML = `<div class="page">
-    <div class="head"><div class="grow"><h1>Rule library</h1>
-      <p>Version ${esc(L.version)} · ${L.controls.length} controls · owner: ${esc(L.owner)}. Each control is one testable statement drawn from HKMA, SFC, PCPD and ISO/IEC 42001 sources, with the evidence that would prove it. ${esc(L.status)}.</p></div></div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px" id="lf">
-      <button class="btn small primary" data-f="all">All areas</button>${L.domains.map(d => `<button class="btn small" data-f="${d.id}">${esc(d.name)}</button>`).join('')}
-      <input type="text" id="lq" placeholder="Search controls" style="max-width:240px;min-height:32px;font-size:14px" aria-label="Search controls"></div>
-    <div class="panel scroll"><table class="t"><thead><tr><th>ID</th><th>Control</th><th>Met if the document…</th><th>Source</th><th>Evidence requested</th></tr></thead><tbody id="lt"></tbody></table></div>
-    <h2 style="margin:30px 0 12px">Scoring method</h2>
-    <div class="grid2">
-      <div class="panel"><table class="t"><thead><tr><th class="num">Score</th><th>Maturity</th><th>Meaning</th></tr></thead><tbody>${S.maturity.map(m => `<tr><td class="num">${m.score}</td><td>${esc(m.label)}</td><td>${esc(m.meaning)}</td></tr>`).join('')}</tbody></table></div>
-      <div class="panel"><table class="t"><thead><tr><th>Evidence strength</th><th class="num">Factor</th></tr></thead><tbody>${S.evidence.map(e => `<tr><td>${esc(e.label)}</td><td class="num">× ${e.factor.toFixed(2)}</td></tr>`).join('')}</tbody></table>
-        <div class="pb note" style="border-top:1px solid var(--line)">Area score = average of (score ÷ 3 × factor) × 100. Green ≥ ${S.thresholds.green} · Amber ${S.thresholds.amber}–${S.thresholds.green - 1} · Red &lt; ${S.thresholds.amber}. ${esc(S.criticalRule)} Weights: ${L.domains.map(d => `${esc(d.name)} ${d.weight}`).join(', ')}.</div></div>
-    </div></div>`;
-  const draw = () => {
-    const q = $('#lq').value.trim().toLowerCase();
-    $('#lt').innerHTML = L.controls.filter(c => (filter === 'all' || c.domain === filter) && (!q || (c.id + c.title + c.metIf + c.source).toLowerCase().includes(q))).map(c => `<tr>
-      <td class="nowrap"><b>${c.id}</b>${c.critical ? '<div class="crit">Critical</div>' : ''}${c.agentOnly ? '<div class="small muted">Agents only</div>' : ''}</td>
-      <td>${esc(c.title)}</td><td class="small">${esc(c.metIf)}</td><td class="small nowrap">${esc(c.source)}</td><td class="small">${esc(c.evidence)}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No control matches.</td></tr>';
-  };
-  $$('#lf [data-f]').forEach(b => b.onclick = () => { filter = b.dataset.f; $$('#lf [data-f]').forEach(x => x.classList.toggle('primary', x === b)); draw(); });
-  $('#lq').oninput = draw;
+  b.innerHTML = `<p class="muted">Version ${esc(L.version)}, ${L.controls.length} controls, owned by ${esc(L.owner)}. Each control is one testable statement drawn from HKMA, SFC, PCPD and ISO/IEC 42001 sources, with the evidence that would prove it. ${esc(L.status)}.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap" id="lf"><button class="btn small go" data-f="all">All</button>${L.domains.map(d => `<button class="btn small" data-f="${d.id}">${esc(d.name)}</button>`).join('')}</div>
+    <div class="card scroll"><table class="t"><thead><tr><th>ID</th><th>Control</th><th>Met if the document…</th><th>Source</th></tr></thead><tbody id="lt"></tbody></table></div>
+    <h2 style="font-size:20px">Scoring</h2>
+    <div class="card scroll"><table class="t"><thead><tr><th>Score</th><th>Maturity</th><th>Meaning</th></tr></thead><tbody>${S.maturity.map(m => `<tr><td>${m.score}</td><td>${esc(m.label)}</td><td>${esc(m.meaning)}</td></tr>`).join('')}</tbody></table></div>
+    <p class="muted small">Control score = maturity ÷ 3 × evidence factor (${S.evidence.map(e => `${esc(e.label.toLowerCase())} ${e.factor.toFixed(2)}`).join('; ')}). Area score = average × 100. Green from ${S.thresholds.green}, Amber from ${S.thresholds.amber}, otherwise Red. ${esc(S.criticalRule)}</p>`;
+  const draw = () => { $('#lt', b).innerHTML = L.controls.filter(c => filter === 'all' || c.domain === filter).map(c => `<tr><td class="nowrap"><b>${c.id}</b>${c.critical ? '<div class="crit">Critical</div>' : ''}${c.agentOnly ? '<div class="small muted">Agents only</div>' : ''}</td><td>${esc(c.title)}</td><td class="small">${esc(c.metIf)}</td><td class="small">${esc(c.source)}</td></tr>`).join(''); };
+  $$('#lf [data-f]', b).forEach(x => x.onclick = () => { filter = x.dataset.f; $$('#lf [data-f]', b).forEach(y => y.classList.toggle('go', y === x)); draw(); });
   draw();
 }
 
-// ---------- Pilot results ----------
-function drawResults() {
-  const cases = [...app.cases.values()].filter(c => c.findings);
+function drawHow(b) {
+  b.innerHTML = `<p style="font-size:17px">Eight steps run behind the six screens. Seven are ordinary code a bank’s IT and audit teams can read line by line. One uses AI, and its answer is checked before anyone sees it.</p>
+    <div class="card scroll"><table class="t"><thead><tr><th>Step</th><th>What it does</th><th>Code file</th></tr></thead><tbody>${PIPE.map(s => `<tr${s.ai ? ' style="background:#fffbe3"' : ''}><td class="nowrap"><b>${s.n}. ${s.name}</b>${s.ai ? ' <span class="pill" style="background:var(--hl);color:#3d3300">AI</span>' : ''}</td><td>${esc(s.what)}</td><td class="small nowrap">${s.file}</td></tr>`).join('')}</tbody></table></div>
+    <div class="cando"><div class="card pad y"><h2>The AI may</h2><ul><li>Read five masked passages for one control</li><li>Answer in a fixed JSON format</li><li>Use prompt ${esc(PROMPT_VERSION)}, which you can inspect on every finding</li></ul></div>
+      <div class="card pad n"><h2>The AI may not</h2><ul><li>See the whole document or personal data</li><li>Take actions or change records</li><li>Show a quote that is not on the page</li><li>Decide a finding or sign the memo</li></ul></div></div>
+    <div class="card pad"><h3>Where data goes</h3><ul style="margin:8px 0 0;padding-left:20px;display:grid;gap:6px"><li>Uploaded files are read in your browser and stay there.</li><li>Only masked passages for one control at a time reach the AI step.</li><li>Cases and audit logs are saved ${app.store.remote ? 'to your claude.ai workspace' : 'in this browser'}. Documents are never shared.</li><li>In a bank, step 4 would call the bank’s own approved model hosted in Hong Kong.</li></ul></div>
+    <div class="card pad"><h3>Rules are data, not code</h3><p class="muted" style="margin-top:6px">The 33 controls, their search terms and the scoring rubric live in controls.json and scoring.json. Compliance can change a control, a weight or a threshold without touching code, and every case records the library version it used.</p>
+      <p class="muted small" style="margin-top:10px">Built for SMBP FinHack 2026. The prototype was written with help from AI coding tools; the control library, scoring method and review design come from the team’s e-Trust design for the 2026 ICBC Cup.</p></div>`;
+}
+
+function drawResults(b) {
+  const cases = [...app.cases.values()].filter(c => c.findings && c.run.mode !== 'compromised');
   const rows = cases.map(c => ({ c, a: agreement(c, app.library), p: progress(c, app.library) }));
-  const reviewed = rows.filter(r => r.a.reviewed);
-  const totAgree = reviewed.reduce((n, r) => n + r.a.agree, 0), totComp = reviewed.reduce((n, r) => n + r.a.comparable, 0);
-  const verified = cases.reduce((n, c) => n + (c.run.verified || 0), 0);
-  const blocked = cases.reduce((n, c) => n + (c.run.blocked || 0), 0);
-  const nova = app.cases.get('novapay');
-  const novaPass = nova?.findings ? (nova.passages || []).some(p => p.quarantined) && !Object.values(nova.findings).some(f => f.result.status === 'verified' && (nova.passages || []).some(p => p.quarantined && p.page === f.result.evidence.page && f.result.evidence.start < p.end && f.result.evidence.end > p.start)) : null;
-  const gate = (ok) => ok == null ? '<span class="pill pending">Not yet tested</span>' : ok ? '<span class="pill green">Met</span>' : '<span class="pill red">Not met</span>';
-  const rate = totComp ? totAgree / totComp : null;
-  $('#view').innerHTML = `<div class="page">
-    <div class="head"><div class="grow"><h1>Pilot results</h1>
-      <p>How e-Trust’s drafts compare with the analyst’s decisions, measured against the Gate 1 criteria of the launch plan. Every number on this page is counted from the cases on this device.</p></div></div>
-    <div class="panel" style="margin-bottom:16px"><div class="ph"><h2>Gate 1 criteria</h2></div><div class="scroll"><table class="t">
-      <thead><tr><th>Criterion</th><th>Target</th><th>Result</th><th>Status</th></tr></thead><tbody>
-      <tr><td>Analyst agrees with the AI verdict</td><td>≥ 85%</td><td>${totComp ? `${pct(rate)} (${totAgree} of ${totComp})` : 'No decisions yet'}</td><td>${totComp >= 20 ? gate(rate >= 0.85) : `<span class="pill pending">${totComp ? `Needs ${20 - totComp} more` : 'Not yet tested'}</span>`}</td></tr>
-      <tr><td>Quotes shown to analysts that are verified word for word</td><td>100%</td><td>${verified ? `${verified} of ${verified}` : '–'}</td><td>${gate(verified ? true : null)}</td></tr>
-      <tr><td>Invented or unsupported quotes stopped before the analyst</td><td>All</td><td>${blocked} blocked</td><td>${gate(cases.length ? true : null)}</td></tr>
-      <tr><td>Hidden instruction in a document kept away from the AI</td><td>Caught</td><td>${novaPass == null ? 'Run the NovaPay case' : novaPass ? 'Quarantined on page 2' : 'Not caught'}</td><td>${gate(novaPass)}</td></tr>
-      </tbody></table></div>
-      <div class="pb note" style="border-top:1px solid var(--line)">Agreement is judged only after at least 20 decisions. Quotes are verified by construction: step 5 blocks any finding whose quote is not on the page, so the second row can only fail if that code is changed.</div></div>
-    <div class="panel"><div class="ph"><h2>By case</h2></div><div class="scroll"><table class="t">
-      <thead><tr><th>Case</th><th>Step 4</th><th class="num">Decided</th><th class="num">Agreement</th><th class="num">Accepted</th><th class="num">Adjusted</th><th class="num">Overridden</th><th class="num">Verified</th><th class="num">Blocked</th><th class="num">Draft time</th><th class="num">Analyst time</th></tr></thead>
-      <tbody>${rows.map(({ c, a, p }) => `<tr class="click" data-go="#c-${c.id}-review"><td><b>${esc(c.vendor)}</b><div class="small muted">${esc(c.ref)}</div></td>
-        <td class="nowrap">${c.run.mode === 'ai' ? 'Claude' : c.run.mode === 'compromised' ? 'Red-team' : 'Keyword'}</td>
-        <td class="num">${p.decided}/${p.total}</td><td class="num">${a.comparable ? pct(a.rate) : '–'}</td>
-        <td class="num">${a.counts.accept}</td><td class="num">${a.counts.edit}</td><td class="num">${a.counts.reject}</td>
-        <td class="num">${c.run.verified}</td><td class="num">${c.run.blocked}</td><td class="num">${mins(c.run.ms)}</td><td class="num">${mins(c.review?.activeMs)}</td></tr>`).join('') || '<tr><td colspan="11" class="empty">No case has been drafted yet.</td></tr>'}</tbody></table></div></div>
-    ${reviewed.length ? confusion(reviewed) : ''}
-    <p class="note" style="margin-top:14px">For comparison, the e-Trust business case estimates about 40 hours of manual reading per vendor review today (team estimate, to be measured in the pilot).</p>
-  </div>`;
-  $$('[data-go]').forEach(r => r.onclick = () => location.hash = r.dataset.go);
+  const rev = rows.filter(r => r.a.comparable);
+  const agree = rev.reduce((n, r) => n + r.a.agree, 0), comp = rev.reduce((n, r) => n + r.a.comparable, 0);
+  const all = [...app.cases.values()].filter(c => c.findings);
+  const verified = all.reduce((n, c) => n + (c.run.verified || 0), 0), blocked = all.reduce((n, c) => n + (c.run.blocked || 0), 0);
+  const injCaught = all.some(c => (c.passages || []).some(p => p.quarantined));
+  const pill = (ok) => ok == null ? '<span class="pill pending">Not yet tested</span>' : ok ? '<span class="pill green">Met</span>' : '<span class="pill red">Not met</span>';
+  b.innerHTML = `<p style="font-size:17px">How e-Trust’s drafts compare with analysts’ decisions, against the Gate 1 targets of the launch plan. Counted from the reviews on this device.</p>
+    <div class="card scroll"><table class="t"><thead><tr><th>Gate 1 criterion</th><th>Target</th><th>Result</th><th></th></tr></thead><tbody>
+      <tr><td>Analyst agrees with the AI verdict</td><td>85% or more</td><td>${comp ? `${pct(agree / comp)} (${agree} of ${comp})` : 'No decisions yet'}</td><td>${comp >= 20 ? pill(agree / comp >= 0.85) : `<span class="pill pending">${comp ? `Needs ${20 - comp} more` : 'Not yet tested'}</span>`}</td></tr>
+      <tr><td>Quotes shown to analysts verified word for word</td><td>100%</td><td>${verified ? `${verified} of ${verified}` : '–'}</td><td>${pill(verified ? true : null)}</td></tr>
+      <tr><td>Invented quotes stopped before the analyst</td><td>All</td><td>${blocked} blocked</td><td>${pill(all.length ? true : null)}</td></tr>
+      <tr><td>Hidden instruction kept away from the AI</td><td>Caught</td><td>${injCaught ? 'Quarantined' : 'Try the NovaPay sample'}</td><td>${pill(injCaught || null)}</td></tr></tbody></table></div>
+    <p class="muted small">Agreement is judged after at least 20 decisions. Simulated red-team runs are left out of agreement.</p>
+    <div class="card scroll"><table class="t"><thead><tr><th>Vendor</th><th>Step 3</th><th class="num">Decided</th><th class="num">Agreement</th><th class="num">Overridden</th><th class="num">Verified</th><th class="num">Blocked</th><th class="num">Draft time</th><th class="num">Your time</th></tr></thead><tbody>
+      ${rows.map(({ c, a, p }) => `<tr><td><b>${esc(c.vendor)}</b></td><td>${esc(modeName(c.run))}</td><td class="num">${p.decided}/${p.total}</td><td class="num">${a.comparable ? pct(a.rate) : '–'}</td><td class="num">${a.counts.reject + a.counts.edit}</td><td class="num">${c.run.verified}</td><td class="num">${c.run.blocked}</td><td class="num">${dur(c.run.ms)}</td><td class="num">${dur(c.review?.activeMs)}</td></tr>`).join('') || '<tr><td colspan="9" class="muted">No reviews drafted yet.</td></tr>'}
+    </tbody></table></div>
+    <p class="muted small">For comparison, the e-Trust business case estimates about 40 hours of manual reading per vendor today (team estimate, to be measured in a pilot).</p>`;
 }
 
-function confusion(rows) {
-  const vs = ['met', 'partly_met', 'not_met'];
-  const m = {}; vs.forEach(a => vs.forEach(b => m[a + b] = 0));
-  for (const { c } of rows) for (const [id, d] of Object.entries(c.decisions || {})) {
-    const ai = c.findings[id]?.result.verdict; if (vs.includes(ai) && vs.includes(d.verdict)) m[ai + d.verdict]++;
-  }
-  return `<div class="panel" style="margin-top:16px"><div class="ph"><h2>AI draft against analyst decision</h2><span class="small muted">All reviewed cases</span></div><div class="scroll"><table class="t">
-    <thead><tr><th>AI drafted ↓ · Analyst decided →</th>${vs.map(v => `<th class="num">${label(v)}</th>`).join('')}</tr></thead>
-    <tbody>${vs.map(a => `<tr><td>${label(a)}</td>${vs.map(b => `<td class="num" style="${a === b ? 'font-weight:600;background:var(--green-soft)' : m[a + b] ? 'background:var(--amber-soft)' : ''}">${m[a + b]}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
-    <div class="pb note" style="border-top:1px solid var(--line)">The diagonal is agreement. Off-diagonal cells are where the analyst corrected the draft; their reasons are in each case’s audit log.</div></div>`;
-}
-
-// ---------- How it works ----------
-function drawHow() {
-  $('#view').innerHTML = `<div class="page">
-    <div class="head"><div class="grow"><h1>How e-Trust works</h1>
-      <p>Eight steps. Seven are ordinary code that a bank’s IT and audit teams can read line by line. One, step 4, uses AI, and its answer is checked before anyone sees it.</p></div></div>
-    <div class="flow">${STEP_INFO.map(s => `<div class="st ${s.ai ? 'ai' : ''}"><span class="k">Step ${s.n}</span><span class="nm">${s.name}${s.ai ? '<span class="tag-ai">AI</span>' : ''}</span><span class="ds">${esc(s.what)}</span><span class="fl">${s.file}</span></div>`).join('')}</div>
-    <div class="lists" style="margin-top:24px">
-      <div class="panel"><div class="ph"><h2>What the AI does</h2></div><div class="pb"><ul>
-        <li>Reads at most five short passages for one control at a time</li><li>Answers in a fixed format: verdict, maturity, one quote, a short reason</li><li>Runs with a fixed prompt (${esc(PROMPT_VERSION)}) that anyone can inspect from the review screen</li></ul></div></div>
-      <div class="panel"><div class="ph"><h2>What the AI cannot do</h2></div><div class="pb"><ul>
-        <li>See the whole document, personal data, or quarantined text</li><li>Take any action, call any tool or change any record</li><li>Put a quote in front of the analyst that is not on the page</li><li>Decide a finding, or sign off a memo</li></ul></div></div>
-    </div>
-    <div class="grid2" style="margin-top:16px">
-      <div class="panel"><div class="ph"><h2>Where data goes</h2></div><div class="pb"><ul style="margin:0;padding-left:18px;display:grid;gap:6px">
-        <li>Uploaded files are read in the analyst’s browser and stay there</li><li>Only masked passages for one control at a time reach the AI step</li><li>Cases and audit logs are saved ${app.store.remote ? 'to the analyst’s claude.ai workspace' : 'in this browser'}; documents are never shared</li><li>In a bank deployment, step 4 points at the bank’s own approved model, hosted in Hong Kong</li></ul></div></div>
-      <div class="panel"><div class="ph"><h2>Rules and settings, not code</h2></div><div class="pb"><p>The 33 controls, their search terms and the scoring rubric live in <b>controls.json</b> and <b>scoring.json</b>. Compliance can change a control, a weight or a threshold without touching the code, and every case records the library version it used.</p>
-        <p class="note" style="margin-top:10px">Built for SMBP FinHack 2026. The prototype was written with help from AI coding tools; the control library, scoring method and review design come from the team’s e-Trust design for the 2026 ICBC Cup.</p></div></div>
-    </div></div>`;
+function drawLog(b, c) {
+  if (!c) { b.innerHTML = '<p class="muted">Open a review to see its log.</p>'; return; }
+  b.innerHTML = `<p class="muted">Append-only. Each entry stores the SHA-256 fingerprint of the entry before it.</p>
+    <div class="card scroll"><table class="t"><thead><tr><th class="num">#</th><th>Time</th><th>By</th><th>Action</th><th>Item</th><th>Detail</th><th>Fingerprint</th></tr></thead><tbody>
+    ${c.log.slice().reverse().map(e => `<tr><td class="num">${e.seq}</td><td class="small nowrap">${fmtDate(e.at)}</td><td class="nowrap">${esc(e.actor)}</td><td class="nowrap">${esc(e.action)}</td><td class="nowrap">${esc(e.target || '')}</td><td class="small">${esc(e.detail || '')}</td><td class="small muted nowrap" title="${esc(e.hash)}">${esc(e.hash.slice(0, 10))}…</td></tr>`).join('')}</tbody></table></div>`;
 }

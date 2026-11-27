@@ -3,37 +3,31 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>e-Trust · Vendor AI review</title>
+<title>e-Trust: vendor AI review</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<div class="shell">
-  <header class="top">
-    <a class="brand" href="#cases" aria-label="e-Trust home">
-      <svg class="seal" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="3" width="26" height="26" rx="5" fill="currentColor"/><path d="M10 16.5l4 4 8-9" fill="none" stroke="var(--rail)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <span class="wordmark">e-Trust</span>
-    </a>
-    <span class="product">Third-party AI review</span>
-    <span class="spacer"></span>
-    <span id="ai-status" class="ai-status" title="">Checking AI…</span>
-    <button id="analyst" class="analyst" type="button" title="Change analyst name"></button>
-  </header>
-  <nav class="rail" aria-label="Main">
-    <a href="#cases" data-nav="cases">Cases</a>
-    <a href="#new" data-nav="new">New review</a>
-    <a href="#library" data-nav="library">Rule library</a>
-    <a href="#results" data-nav="results">Pilot results</a>
-    <a href="#how" data-nav="how">How it works</a>
-    <div class="rail-foot">
-      <div>Rule library v0.1 · 33 controls</div>
-      <div id="store-status">Saving in this browser</div>
-    </div>
+<header class="bar">
+  <a class="logo" href="#start" aria-label="e-Trust, back to start">
+    <svg viewBox="0 0 34 34" aria-hidden="true"><rect x="1" y="1" width="32" height="32" rx="7" fill="var(--pen)"/><path d="M9 18.5l5 5 11-12" fill="none" stroke="var(--hl)" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>e-Trust</span>
+  </a>
+  <span id="case-chip" class="case-chip" hidden></span>
+  <nav class="links" aria-label="Reference">
+    <button type="button" data-drawer="saved">Saved reviews</button>
+    <button type="button" data-drawer="library">Rule library</button>
+    <button type="button" data-drawer="how">How it works</button>
+    <button type="button" data-drawer="results">Pilot results</button>
   </nav>
-  <main id="view" tabindex="-1"></main>
-</div>
+  <button id="ai-pill" class="ai-pill" type="button" data-drawer="how" title="About the AI step">Checking AI…</button>
+</header>
+<nav id="stepper" class="stepper" aria-label="Review steps" hidden></nav>
+<main id="view" tabindex="-1"></main>
+<footer id="actions" class="actions" hidden></footer>
+<aside id="drawer" class="drawer" hidden aria-modal="true" role="dialog"></aside>
 <div id="dialog" class="dialog" hidden></div>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script type="module" src="app.js"></script>

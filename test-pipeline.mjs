@@ -1,4 +1,4 @@
-// Runs the whole pipeline in Node on the NovaPay test document, with a stand-in
+// Runs the whole pipeline in Node on the example documents, with a stand-in
 // for the AI, to check that every non-AI step behaves as designed.
 import fs from 'node:fs';
 import { runPipeline } from './pipeline.js';
@@ -22,7 +22,7 @@ const fakeSample = async (prompt) => {
 };
 
 let fails = 0;
-for (const [id, mode] of [['novapay','ai'],['novapay','keyword'],['novapay','compromised']]) {
+for (const [id, mode] of [['lumen','ai'],['harbour','keyword'],['novapay','ai'],['novapay','compromised']]) {
   const c = { id, docs: [load(id)], log: [], usesAgents: false };
   await runPipeline(c, library, { mode, sample: fakeSample, onStep: () => {}, actor: 'test' });
   const chain = await verifyChain(c.log);
@@ -35,7 +35,7 @@ for (const [id, mode] of [['novapay','ai'],['novapay','keyword'],['novapay','com
   // tamper test
   c.log[3].detail = 'changed'; const t = await verifyChain(c.log);
   if (t.ok || t.brokenAt !== 4) { console.log('  FAIL tamper', t); fails++; }
-  if (id === 'microsoft' && mode === 'ai') {
+  if (id === 'lumen' && mode === 'ai') {
     const ex = c.findings['DAT-04']; console.log('  DAT-04 top:', ex.candidates.map(x => x.page + ':' + x.score).join(' '), '|', ex.result.status, ex.result.evidence?.quote.slice(0, 90));
   }
 }

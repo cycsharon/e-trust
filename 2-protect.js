@@ -18,12 +18,12 @@ const MASKS = [
 // Masking keeps the text the same length is NOT required: verification runs on
 // the masked text, the same text the AI saw.
 export function maskText(text) {
-  const counts = {};
+  const counts = {}, found = [];
   let out = text;
   for (const m of MASKS) {
-    out = out.replace(m.re, () => { counts[m.label] = (counts[m.label] || 0) + 1; return `[${m.label}]`; });
+    out = out.replace(m.re, (hit) => { counts[m.label] = (counts[m.label] || 0) + 1; found.push({ label: m.label, original: hit }); return `[${m.label}]`; });
   }
-  return { text: out, counts };
+  return { text: out, counts, found };
 }
 
 // Phrases that only make sense as instructions to an AI system.
@@ -54,12 +54,13 @@ export function screenPassage(passage, page) {
 
 // Runs both jobs over every passage of a case.
 export function protect(passages, docs) {
-  const summary = { masked: {}, quarantined: 0 };
+  const summary = { masked: {}, quarantined: 0, examples: [] };
   for (const p of passages) {
     const page = docs[p.doc].pages.find(pg => pg.n === p.page);
     const m = maskText(p.text);
     p.masked = m.text;
     for (const [k, v] of Object.entries(m.counts)) summary.masked[k] = (summary.masked[k] || 0) + v;
+    for (const f of m.found) if (summary.examples.length < 8) summary.examples.push({ ...f, page: p.page, doc: p.doc });
     p.flags = screenPassage(p, page);
     p.quarantined = p.flags.length > 0;
     if (p.quarantined) summary.quarantined++;
