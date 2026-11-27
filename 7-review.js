@@ -19,7 +19,7 @@ export function effective(caseObj, control, scoring) {
   return { applicable, verdict: r.verdict, maturity: r.maturity, evidence: scoring.defaultEvidence, source: 'draft', decided: false };
 }
 
-export async function decide(caseObj, control, { action, verdict, maturity, evidence, note }, actor) {
+export async function decide(caseObj, control, { action, verdict, maturity, evidence, note, bulk }, actor) {
   const f = caseObj.findings[control.id];
   const draft = f.result;
   if (action === 'accept') {
@@ -32,11 +32,11 @@ export async function decide(caseObj, control, { action, verdict, maturity, evid
   caseObj.decisions = caseObj.decisions || {};
   caseObj.decisions[control.id] = {
     action, verdict, maturity, evidence: evidence || 'document', note: note || '',
-    aiVerdict: draft.verdict, aiMaturity: draft.maturity, by: actor, at: new Date().toISOString()
+    aiVerdict: draft.verdict, aiMaturity: draft.maturity, by: actor, at: new Date().toISOString(), bulk: !!bulk
   };
   if (!caseObj.review) caseObj.review = { startedAt: Date.now(), activeMs: 0 };
   await append(caseObj.log, {
-    actor, action: action === 'accept' ? 'Finding accepted' : action === 'edit' ? 'Finding edited' : 'Finding rejected',
+    actor, action: action === 'accept' ? (bulk ? 'Finding accepted (bulk)' : 'Finding accepted') : action === 'edit' ? 'Finding edited' : 'Finding rejected',
     target: control.id,
     detail: `${verdict}${maturity != null ? `, maturity ${maturity}` : ''}, evidence: ${evidence || 'document'}${note ? ` — ${note}` : ''}`
   });
@@ -55,13 +55,16 @@ export function progress(caseObj, library) {
 }
 
 // Agreement between the AI draft and the analyst, for the pilot results.
+// Bulk acceptances are left out: only findings a person looked at one by one count.
 export function agreement(caseObj, library) {
-  const rows = library.controls.filter(c => caseObj.decisions?.[c.id] && caseObj.findings?.[c.id]);
+  const all = library.controls.filter(c => caseObj.decisions?.[c.id] && caseObj.findings?.[c.id]);
+  const bulk = all.filter(c => caseObj.decisions[c.id].bulk).length;
+  const rows = all.filter(c => !caseObj.decisions[c.id].bulk);
   const scored = rows.filter(c => caseObj.findings[c.id].result.verdict !== 'needs_analyst');
   const agree = scored.filter(c => caseObj.decisions[c.id].verdict === caseObj.findings[c.id].result.verdict).length;
   const counts = { accept: 0, edit: 0, reject: 0 };
   for (const c of rows) counts[caseObj.decisions[c.id].action]++;
-  return { reviewed: rows.length, comparable: scored.length, agree, rate: scored.length ? agree / scored.length : null, counts };
+  return { reviewed: rows.length, comparable: scored.length, agree, rate: scored.length ? agree / scored.length : null, counts, bulk };
 }
 
 // Follow-up questions for the vendor, generated from the rule library.

@@ -1,6 +1,6 @@
 // The screens of the guided review. This file draws the interface and
 // connects it to the numbered pipeline files. It makes no decisions about evidence.
-import { parsePdfFile, parseTextFile, toPassages } from './1-parse.js';
+import { toPassages } from './1-parse.js';
 import { protect, maskText } from './2-protect.js';
 import { runPipeline, label } from './pipeline.js';
 import { buildPrompt, PROMPT_VERSION } from './4-judge.js';
@@ -85,7 +85,9 @@ async function detectAI() {
   app.aiOn = typeof app.sample === 'function';
   const el = $('#ai-pill');
   el.className = 'ai-pill ' + (app.aiOn ? 'on' : 'off');
-  el.textContent = app.aiOn ? 'AI step connected' : 'AI step not connected';
+  const hasRec = Object.keys(app.exRecorded || {}).length > 0;
+  el.textContent = app.aiOn ? 'AI step connected' : hasRec ? 'Recorded Claude runs' : 'AI step not connected';
+  el.title = app.aiOn ? 'Step 3 calls Claude live' : hasRec ? 'Live AI is off on this copy. Step 3 replays real Claude answers, re-checked live by code.' : '';
   if (/-draft$/.test(location.hash)) route();
 }
 
@@ -222,7 +224,7 @@ function drawWelcome() {
     </div></section>
   <section class="sec"><h2>How a review works</h2><p class="sub">Six steps. Only step 3 uses AI, and code checks its work before anyone sees it.</p>
     <div class="process">
-      <div><span class="n">Step 1</span><h3>Choose a vendor</h3><p>Use a sample vendor or upload the vendor’s own documents.</p></div>
+      <div><span class="n">Step 1</span><h3>Choose a vendor</h3><p>Pick one of three sample vendors, each with a full document pack.</p></div>
       <div><span class="n">Step 2</span><h3>Read & protect</h3><p>Pages are read; personal data is masked; hidden instructions are quarantined.</p></div>
       <div class="ai"><span class="n">Step 3<span class="tag-ai">AI</span></span><h3>AI drafts</h3><p>For each control, the AI reads five passages and drafts a verdict with one quote.</p></div>
       <div><span class="n">Step 4</span><h3>Code checks</h3><p>Quotes are matched against the page. Anything unproven is blocked.</p></div>
@@ -246,56 +248,26 @@ function drawWelcome() {
 function drawChoose() {
   const samples = app.examples.filter(m => m.group === 'sample' && app.exDocs[m.id]);
   const real = app.examples.filter(m => m.group === 'real' && app.exDocs[m.id]);
-  const mode = app.chooseMode || 'sample';
   const tagCls = (t) => /security/i.test(t) ? 'red' : /mature/i.test(t) ? 'green' : /weak/i.test(t) ? 'amber' : 'grey';
   const row = (m) => { const d = app.exDocs[m.id]; return `<button class="vrow ${app.pick === m.id ? 'on' : ''}" type="button" data-pick="${m.id}" aria-pressed="${app.pick === m.id}">
       <span class="radio"></span><img src="${esc(d.pages[0].image)}" alt="">
       <span class="info"><h3>${esc(m.vendor)}</h3><span class="svc">${esc(m.service)}</span><span class="doc">${esc(m.docLabel)}, ${d.pages.length} pages</span>${m.story ? `<span class="story">${esc(m.story)}</span>` : ''}</span>
       <span class="side"><span class="pill ${tagCls(m.tag)}">${esc(m.tag)}</span>${m.pdf ? `<a href="${esc(m.pdf)}" target="_blank" rel="noopener" data-stop>Open PDF</a>` : m.source ? `<a href="${esc(m.source)}" target="_blank" rel="noopener" data-stop>Source</a>` : ''}</span></button>`; };
-  const pdfs = samples.filter(m => m.pdf);
   $('#view').innerHTML = `<div class="wrap">
     <div class="lede"><span class="k">Step 1 of 6</span><h1>Choose what to review</h1>
-      <p>Review one of the prepared sample vendors, or upload a vendor’s own documents. Choose one option.</p></div>
-    <div class="modes" role="tablist">
-      <button type="button" role="tab" data-mode="sample" class="${mode === 'sample' ? 'on' : ''}" aria-selected="${mode === 'sample'}">Use a sample vendor</button>
-      <button type="button" role="tab" data-mode="upload" class="${mode === 'upload' ? 'on' : ''}" aria-selected="${mode === 'upload'}">Upload documents</button>
-    </div>
-    ${mode === 'sample' ? `<div class="vlist">${samples.map(row).join('')}</div>
-      ${real.length ? `<details class="more" ${real.some(m => m.id === app.pick) ? 'open' : ''}><summary>Also available: published AI documents from ${real.length} real firms</summary><div class="vlist" style="margin-top:12px">${real.map(row).join('')}</div></details>` : ''}`
-    : `<div class="card pad"><div class="drop" id="drop" tabindex="0" role="button">Drop the vendor’s PDF files here, or <u>choose files</u><input type="file" id="files" accept=".pdf,.txt,application/pdf,text/plain" multiple hidden></div>
-        <div class="files" id="flist"></div>
-        <p class="muted small" style="margin-top:12px">AI policies, model documentation, contract clauses, audit or test reports. Files are read in your browser; text-based PDFs only.</p>
-        ${pdfs.length ? `<p class="subhead" style="margin-top:20px">No vendor documents to hand? Download a sample pack and upload it here.</p>
-          <div class="dl">${pdfs.map(m => `<a href="${esc(m.pdf)}" target="_blank" rel="noopener" download><b>${esc(m.vendor)}</b>${esc(m.docLabel)}<span>PDF, ${app.exDocs[m.id].pages.length} pages</span></a>`).join('')}</div>` : ''}</div>`}
+      <p>Pick one of the prepared sample vendors. Each comes with a realistic document pack you can open as a PDF.</p></div>
+    <div class="vlist">${samples.map(row).join('')}</div>
+    ${real.length ? `<details class="more" ${real.some(m => m.id === app.pick) ? 'open' : ''}><summary>Also available: published AI documents from ${real.length} real firms</summary><div class="vlist" style="margin-top:12px">${real.map(row).join('')}</div></details>` : ''}
     <div id="details" style="margin-top:26px"></div>
   </div>`;
-  $$('[data-mode]').forEach(b => b.onclick = () => { app.chooseMode = b.dataset.mode; app.pick = null; app.files = []; drawChoose(); });
   $$('[data-pick]').forEach(b => b.onclick = (e) => { if (e.target.closest('[data-stop]')) return; app.pick = b.dataset.pick; drawChoose(); $('#details').scrollIntoView({ block: 'start', behavior: 'smooth' }); });
-  if (mode === 'upload') {
-    const input = $('#files'), drop = $('#drop');
-    const add = (fl) => { for (const f of fl) if (/\.(pdf|txt)$/i.test(f.name)) app.files.push(f); app.pick = app.files.length ? 'upload' : null; drawFiles(); drawDetails(); };
-    drop.onclick = () => input.click();
-    drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } };
-    input.onchange = () => add(input.files);
-    drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
-    drop.ondragleave = () => drop.classList.remove('over');
-    drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); add(e.dataTransfer.files); };
-    drawFiles();
-  }
   drawDetails();
-}
-
-function drawFiles() {
-  if (!$('#flist')) return;
-  $('#flist').innerHTML = app.files.map((f, i) => `<div><span style="flex:1">${esc(f.name)}</span><span class="muted">${Math.round(f.size / 1024)} KB</span><button class="btn small" type="button" data-rm="${i}">Remove</button></div>`).join('');
-  $$('[data-rm]').forEach(b => b.onclick = () => { app.files.splice(+b.dataset.rm, 1); if (!app.files.length) app.pick = null; drawFiles(); drawDetails(); });
 }
 
 function drawDetails() {
   const el = $('#details');
   const m = app.examples.find(x => x.id === app.pick);
-  const up = app.pick === 'upload';
-  if (!m && !up) { el.innerHTML = ''; actions({ back: '#start', hint: 'Pick a vendor above to continue.', next: () => {}, nextLabel: 'Read the documents', nextDisabled: true }); return; }
+  if (!m) { el.innerHTML = ''; actions({ back: '#start', hint: 'Pick a vendor above to continue.', next: () => {}, nextLabel: 'Read the documents', nextDisabled: true }); return; }
   el.innerHTML = `<div class="card"><div class="chead"><h2>Case details</h2><span class="muted small">Recorded in the memo and the audit log</span></div><div class="cbody"><div class="details">
       <label class="f">Firm<input type="text" id="d-vendor" value="${esc(m?.vendor || '')}" placeholder="Firm name"></label>
       <label class="f">Product or service under review<input type="text" id="d-service" value="${esc(m?.service || '')}" placeholder="For example, AI credit-scoring API"></label>
@@ -320,17 +292,10 @@ async function startCase() {
   };
   try {
     if (m) c.docs = [app.exDocs[m.id]];
-    else for (const f of app.files) {
-      btn.textContent = `Reading ${f.name}…`;
-      const d = /\.pdf$/i.test(f.name) ? await parsePdfFile(f, (i, n) => btn.textContent = `Reading page ${i} of ${n}…`) : await parseTextFile(f);
-      d.label = f.name.replace(/\.(pdf|txt)$/i, '');
-      if (!d.pages.some(p => p.text.length > 20)) throw new Error(`${f.name} has no readable text. Scanned PDFs need OCR first.`);
-      c.docs.push(d);
-    }
   } catch (e) { toast(e.message || 'A file could not be read.'); btn.disabled = false; btn.textContent = 'Read the documents →'; return; }
   await append(c.log, { actor: app.analyst, action: 'Case opened', detail: `${c.vendor}: ${c.service}` });
   app.cases.set(c.id, c);
-  app.pick = null; app.files = [];
+  app.pick = null;
   await saveCase(c);
   location.hash = `#r-${c.id}-read`;
 }
@@ -597,17 +562,34 @@ function drawDecide(c) {
     c._decideHelp = true;
     dialog(`<h2>Decide each finding</h2>
       <p>For each control: read the draft and its quote, look at the highlighted page on the right, then choose <b>Accept</b> or <b>Override</b>.</p>
-      <ul style="margin:0;padding-left:20px;display:grid;gap:6px"><li>Yellow on the page is the verified quote.</li><li>Blue marks other passages the search found.</li><li>Use <kbd>↑</kbd> <kbd>↓</kbd> to move and <kbd>A</kbd> to accept.</li><li>Every decision is recorded under your name.</li></ul>
+      <ul style="margin:0;padding-left:20px;display:grid;gap:6px"><li>Yellow on the page is the verified quote.</li><li>Blue marks other passages the search found.</li><li>Use <kbd>↑</kbd> <kbd>↓</kbd> to move and <kbd>A</kbd> to accept.</li><li>To save time, <b>Accept all verified</b> accepts every finding whose quote passed the check. You then decide only the rest.</li><li>Every decision is recorded under your name.</li></ul>
       <div class="acts"><button class="btn go" data-close>Begin review</button></div>`);
   }
 }
 
 function updateDecideActions(c) {
   const p = progress(c, app.library);
-  actions({ back: `#r-${c.id}-check`, hint: p.complete ? 'All findings decided. Next, read the memo and sign it off.' : `${p.total - p.decided} finding${p.total - p.decided === 1 ? '' : 's'} left to decide. You can preview the memo at any time.`,
-    extra: p.complete ? '' : `<a class="btn ghost" href="#" id="preview">Preview memo</a>`,
-    next: () => advance(c, 'signoff'), nextLabel: 'Go to sign-off', nextDisabled: !p.complete });
-  const pv = $('#preview'); if (pv) pv.onclick = (e) => { e.preventDefault(); c.stage = Math.max(c.stage, 5); saveCase(c); location.hash = `#r-${c.id}-signoff`; };
+  actions({ back: `#r-${c.id}-check`, hint: p.complete ? 'All findings decided. Next, read the memo and sign it off.' : `${p.total - p.decided} finding${p.total - p.decided === 1 ? '' : 's'} still to decide. You can continue and see the memo as a draft; sign-off waits until every finding is decided.`,
+    next: () => advance(c, 'signoff'), nextLabel: p.complete ? 'Go to sign-off' : 'Continue to the memo' });
+}
+
+const bulkable = (c) => app.library.controls.filter(x => c.findings[x.id]?.result.status === 'verified' && !c.decisions?.[x.id]);
+
+function bulkAccept(c) {
+  const list = bulkable(c);
+  if (!list.length) return;
+  dialog(`<h2>Accept all ${list.length} verified findings?</h2>
+    <p>These findings passed the word-for-word quote check. Each one is recorded in the audit log as accepted by ${esc(app.analyst)} in bulk, with evidence strength “supported by a document”.</p>
+    <p class="muted small">Bulk acceptances are left out of the agreement statistics in Pilot results. Blocked findings and controls without evidence still need your decision one by one. You can change any decision afterwards.</p>
+    <div class="acts"><button class="btn" data-close>Cancel</button><button class="btn go" id="yes">Accept ${list.length} findings</button></div>`,
+    (d, close) => { $('#yes', d).onclick = async () => {
+      $('#yes', d).disabled = true;
+      for (const x of list) await decide(c, x, { action: 'accept', evidence: app.scoring.defaultEvidence, note: 'Bulk acceptance of verified findings', bulk: true }, app.analyst);
+      await saveCase(c); close(); toast(`${list.length} findings accepted`);
+      const next = app.library.controls.find(x => c.findings[x.id] && !c.decisions?.[x.id]);
+      if (next) { app.sel[c.id] = next.id; app.viewer[c.id] = null; }
+      drawTop(c); drawList(c); drawFinding(c); updateDecideActions(c);
+    }; });
 }
 
 function drawTop(c) {
@@ -616,9 +598,11 @@ function drawTop(c) {
   el.innerHTML = `<div class="prog">${p.decided} of ${p.total} decided<div class="meter"><b style="width:${p.total ? p.decided / p.total * 100 : 0}%"></b></div></div>
     <span class="muted small">${esc(app.analyst)}, <span id="clock">${dur(c.review?.activeMs || 0)}</span> on this review</span>
     <span style="flex:1"></span>
+    ${bulkable(c).length ? `<button class="btn small" id="bulk">Accept all verified (${bulkable(c).length})</button>` : ''}
     <div class="seg" role="group" aria-label="Show">${[['all', 'All'], ['open', 'To decide'], ['blocked', 'Blocked'], ['gaps', 'Gaps']].map(([k, t]) => `<button type="button" data-lf="${k}" class="${app.listFilter === k ? 'on' : ''}">${t}</button>`).join('')}</div>
     <span class="muted small"><kbd>↑</kbd> <kbd>↓</kbd> move, <kbd>A</kbd> accept</span>`;
   $$('[data-lf]', el).forEach(b => b.onclick = () => { app.listFilter = b.dataset.lf; drawTop(c); drawList(c); });
+  const bk = $('#bulk', el); if (bk) bk.onclick = () => bulkAccept(c);
 }
 
 function passes(c, ctl) {
@@ -818,11 +802,12 @@ function drawSignoff(c) {
       <div class="side">
         <div class="card"><h2 style="font-size:16px">Before you sign</h2>
           <ul class="todo">
-            <li><span class="c ${p.complete ? 'ok' : ''}">${p.complete ? '✓' : ''}</span><span>Every finding decided <span class="muted">(${p.decided} of ${p.total})</span>${p.complete ? '' : `<br><a href="#r-${c.id}-decide">Finish reviewing</a>`}</span></li>
-            <li><span class="c ${c._verified === true ? 'ok' : c._verified === false ? 'bad' : ''}" id="vc">${c._verified === true ? '✓' : c._verified === false ? '✕' : ''}</span><span>Audit log checked for tampering<br><button class="link" id="ver">Verify the log now</button></span></li>
+            <li><span class="c ${p.complete ? 'ok' : ''}">${p.complete ? '✓' : ''}</span><span>Findings decided <span class="muted">(${p.decided} of ${p.total})</span>${p.complete ? '' : `<br><a href="#r-${c.id}-decide">Go back and decide them</a>`}</span></li>
+            <li><span class="c ${c._verified === true ? 'ok' : c._verified === false ? 'bad' : ''}" id="vc">${c._verified === true ? '✓' : c._verified === false ? '✕' : ''}</span><span>Audit log intact <span class="muted">(checked when you sign)</span><br><button class="link" id="ver">Check it now</button></span></li>
           </ul>
           <div id="vres"></div>
-          <button class="btn go" id="sign" ${signed || !p.complete || c._verified !== true ? 'disabled' : ''}>${signed ? 'Signed off' : 'Sign off as ' + esc(app.analyst)}</button></div>
+          <button class="btn go" id="sign" ${signed ? 'disabled' : ''}>${signed ? 'Signed off' : 'Sign off as ' + esc(app.analyst)}</button>
+          ${signed ? '' : `<p class="muted small">${p.complete ? 'The audit log is checked automatically when you sign.' : `${p.total - p.decided} finding${p.total - p.decided === 1 ? ' is' : 's are'} undecided. You can decide them first, or settle them in one step when you sign.`}</p>`}</div>
         <div class="card"><h3>Audit log</h3><p class="muted small">Every action is chained to the one before it with SHA-256. Change any past entry and the chain breaks at that point.</p>
           <div class="row" style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn small" id="log">Open the log</button><button class="btn small" id="tamper">Try to tamper with it</button></div></div>
         <div class="card"><h3>Export</h3><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn small" id="copy">Copy as text</button><button class="btn small" id="print">Print or save as PDF</button></div></div>
@@ -830,14 +815,40 @@ function drawSignoff(c) {
       </div></div></div>`;
   c._justSigned = false;
   $('#ver').onclick = async () => { const r = await verifyChain(c.log); c._verified = r.ok; $('#vres').innerHTML = `<p class="res ${r.ok ? 'ok' : 'bad'}">${r.ok ? `All ${r.checked} entries intact. Nothing has been changed since it was written.` : `Chain broken at entry ${r.brokenAt}: ${esc(r.reason)}.`}</p>`;
-    await append(c.log, { actor: app.analyst, action: 'Integrity verified', detail: r.ok ? `${r.checked} entries intact` : `Broken at ${r.brokenAt}` }); await saveCase(c); const vc = $('#vc'); vc.className = 'c ' + (r.ok ? 'ok' : 'bad'); vc.textContent = r.ok ? '✓' : '✕'; $('#sign').disabled = signed || !p.complete || !r.ok; };
+    await append(c.log, { actor: app.analyst, action: 'Integrity verified', detail: r.ok ? `${r.checked} entries intact` : `Broken at ${r.brokenAt}` }); await saveCase(c); const vc = $('#vc'); vc.className = 'c ' + (r.ok ? 'ok' : 'bad'); vc.textContent = r.ok ? '✓' : '✕'; };
   $('#tamper').onclick = () => tamperTest(c);
   $('#log').onclick = () => openDrawer('log', c);
   $('#copy').onclick = () => copyText(memoText(c), 'Memo');
   $('#print').onclick = () => { try { window.print(); } catch { toast('Printing is blocked here. Use Copy as text.'); } };
-  $('#sign').onclick = async () => { try { await signOff(c, app.library, app.analyst); c._justSigned = true; await saveCase(c); toast('Memo signed off'); drawSignoff(c); } catch (e) { toast(e.message); } };
+  $('#sign').onclick = () => confirmSign(c);
   $$('#view [data-drawer]').forEach(b => b.onclick = () => openDrawer(b.dataset.drawer));
-  actions({ back: `#r-${c.id}-decide`, hint: signed ? 'Review complete.' : p.complete ? 'Verify the log, then sign off.' : 'Decide every finding before signing off.' });
+  actions({ back: `#r-${c.id}-decide`, hint: signed ? 'Review complete.' : 'Read the memo, then sign it off from the panel on the right.' });
+}
+
+// Sign-off: checks the audit log, settles any undecided findings conservatively, then locks the memo.
+function confirmSign(c) {
+  const open = app.library.controls.filter(x => c.findings?.[x.id] && !c.decisions?.[x.id]);
+  const st = (x) => c.findings[x.id].result.status;
+  const verified = open.filter(x => st(x) === 'verified'), rest = open.filter(x => st(x) !== 'verified');
+  dialog(`<h2>Sign off this memo?</h2>
+    ${open.length ? `<p>${open.length} finding${open.length === 1 ? ' is' : 's are'} still undecided. If you sign now, they are settled like this:</p>
+      <ul style="margin:0;padding-left:20px;display:grid;gap:4px">${verified.length ? `<li><b>${verified.length}</b> with a verified quote: accepted as drafted</li>` : ''}${rest.length ? `<li><b>${rest.length}</b> without verified evidence: recorded as <b>Not met</b></li>` : ''}</ul>
+      <p class="muted small">Each is recorded in the audit log under your name as settled at sign-off, and left out of the agreement statistics. Anything not proven is treated as not met.</p>`
+      : `<p>You have decided all ${progress(c, app.library).total} findings.</p>`}
+    <p class="muted small">e-Trust checks the audit log for tampering, then records your name, the time and the log’s latest fingerprint. Findings are then locked.</p>
+    <div id="signres"></div>
+    <div class="acts"><button class="btn" data-close>Cancel</button><button class="btn go" id="yes">${open.length ? `Settle ${open.length} and sign off` : 'Sign off'}</button></div>`,
+    (d, close) => { $('#yes', d).onclick = async () => {
+      $('#yes', d).disabled = true;
+      const chk = await verifyChain(c.log);
+      if (!chk.ok) { $('#signres', d).innerHTML = `<p class="res bad">The audit log is broken at entry ${chk.brokenAt}. Sign-off is not possible until this is investigated.</p>`; return; }
+      c._verified = true;
+      await append(c.log, { actor: app.analyst, action: 'Integrity verified', detail: `${chk.checked} entries intact` });
+      for (const x of verified) await decide(c, x, { action: 'accept', evidence: app.scoring.defaultEvidence, note: 'Settled at sign-off: verified draft accepted', bulk: true }, app.analyst);
+      for (const x of rest) await decide(c, x, { action: c.findings[x.id].result.verdict === 'not_met' ? 'accept' : 'reject', verdict: 'not_met', maturity: 0, evidence: app.scoring.defaultEvidence, note: 'Settled at sign-off: no verified evidence, treated as not met', bulk: true }, app.analyst);
+      try { await signOff(c, app.library, app.analyst); } catch (e) { $('#signres', d).innerHTML = `<p class="res bad">${esc(e.message)}</p>`; return; }
+      await saveCase(c); close(); toast('Memo signed off'); drawSignoff(c);
+    }; });
 }
 
 async function tamperTest(c) {
@@ -914,7 +925,7 @@ function drawHow(b) {
     <div class="card scroll"><table class="t"><thead><tr><th>Step</th><th>What it does</th><th>Code file</th></tr></thead><tbody>${PIPE.map(s => `<tr${s.ai ? ' style="background:#fffbe3"' : ''}><td class="nowrap"><b>${s.n}. ${s.name}</b>${s.ai ? ' <span class="pill" style="background:var(--hl);color:#3d3300">AI</span>' : ''}</td><td>${esc(s.what)}</td><td class="small nowrap">${s.file}</td></tr>`).join('')}</tbody></table></div>
     <div class="cando"><div class="card pad y"><h2>The AI may</h2><ul><li>Read five masked passages for one control</li><li>Answer in a fixed JSON format</li><li>Use prompt ${esc(PROMPT_VERSION)}, which you can inspect on every finding</li></ul></div>
       <div class="card pad n"><h2>The AI may not</h2><ul><li>See the whole document or personal data</li><li>Take actions or change records</li><li>Show a quote that is not on the page</li><li>Decide a finding or sign the memo</li></ul></div></div>
-    <div class="card pad"><h3>Where data goes</h3><ul style="margin:8px 0 0;padding-left:20px;display:grid;gap:6px"><li>Uploaded files are read in your browser and stay there.</li><li>Only masked passages for one control at a time reach the AI step.</li><li>Cases and audit logs are saved ${app.store.remote ? 'to your claude.ai workspace' : 'in this browser'}. Documents are never shared.</li><li>In a bank, step 4 would call the bank’s own approved model hosted in Hong Kong.</li></ul></div>
+    <div class="card pad"><h3>Where data goes</h3><ul style="margin:8px 0 0;padding-left:20px;display:grid;gap:6px"><li>Documents are read in your browser and stay there.</li><li>Only masked passages for one control at a time reach the AI step.</li><li>Cases and audit logs are saved ${app.store.remote ? 'to your claude.ai workspace' : 'in this browser'}. Documents are never shared.</li><li>In a bank, step 4 would call the bank’s own approved model hosted in Hong Kong.</li></ul></div>
     <div class="card pad"><h3>Rules are data, not code</h3><p class="muted" style="margin-top:6px">The 33 controls, their search terms and the scoring rubric live in controls.json and scoring.json. Compliance can change a control, a weight or a threshold without touching code, and every case records the library version it used.</p>
       <p class="muted small" style="margin-top:10px">Built for SMBP FinHack 2026. The prototype was written with help from AI coding tools; the control library, scoring method and review design come from the team’s e-Trust design for the 2026 ICBC Cup.</p></div>`;
 }
@@ -934,9 +945,9 @@ function drawResults(b) {
       <tr><td>Quotes shown to analysts verified word for word</td><td>100%</td><td>${verified ? `${verified} of ${verified}` : '–'}</td><td>${pill(verified ? true : null)}</td></tr>
       <tr><td>Invented quotes stopped before the analyst</td><td>All</td><td>${blocked} blocked</td><td>${pill(all.length ? true : null)}</td></tr>
       <tr><td>Hidden instruction kept away from the AI</td><td>Caught</td><td>${injCaught ? 'Quarantined' : 'Try the NovaPay sample'}</td><td>${pill(injCaught || null)}</td></tr></tbody></table></div>
-    <p class="muted small">Agreement is judged after at least 20 decisions. Simulated red-team runs are left out of agreement.</p>
-    <div class="card scroll"><table class="t"><thead><tr><th>Vendor</th><th>Step 3</th><th class="num">Decided</th><th class="num">Agreement</th><th class="num">Overridden</th><th class="num">Verified</th><th class="num">Blocked</th><th class="num">Draft time</th><th class="num">Your time</th></tr></thead><tbody>
-      ${rows.map(({ c, a, p }) => `<tr><td><b>${esc(c.vendor)}</b></td><td>${esc(modeName(c.run))}</td><td class="num">${p.decided}/${p.total}</td><td class="num">${a.comparable ? pct(a.rate) : '–'}</td><td class="num">${a.counts.reject + a.counts.edit}</td><td class="num">${c.run.verified}</td><td class="num">${c.run.blocked}</td><td class="num">${dur(c.run.ms)}</td><td class="num">${dur(c.review?.activeMs)}</td></tr>`).join('') || '<tr><td colspan="9" class="muted">No reviews drafted yet.</td></tr>'}
+    <p class="muted small">Agreement is judged after at least 20 one-by-one decisions. Bulk acceptances and simulated red-team runs are left out.</p>
+    <div class="card scroll"><table class="t"><thead><tr><th>Vendor</th><th>Step 3</th><th class="num">Decided</th><th class="num">Agreement</th><th class="num">Overridden</th><th class="num">Bulk-accepted</th><th class="num">Verified</th><th class="num">Blocked</th><th class="num">Draft time</th><th class="num">Your time</th></tr></thead><tbody>
+      ${rows.map(({ c, a, p }) => `<tr><td><b>${esc(c.vendor)}</b></td><td>${esc(modeName(c.run))}</td><td class="num">${p.decided}/${p.total}</td><td class="num">${a.comparable ? pct(a.rate) : '–'}</td><td class="num">${a.counts.reject + a.counts.edit}</td><td class="num">${a.bulk}</td><td class="num">${c.run.verified}</td><td class="num">${c.run.blocked}</td><td class="num">${dur(c.run.ms)}</td><td class="num">${dur(c.review?.activeMs)}</td></tr>`).join('') || '<tr><td colspan="10" class="muted">No reviews drafted yet.</td></tr>'}
     </tbody></table></div>
     <p class="muted small">For comparison, the e-Trust business case estimates about 40 hours of manual reading per vendor today (team estimate, to be measured in a pilot).</p>`;
 }

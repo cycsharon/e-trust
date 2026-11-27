@@ -13,7 +13,7 @@
     "docNote": "Fictional firm, written for this demo",
     "pdf": "lumen-source.pdf",
     "source": null,
-    "recorded": false
+    "recorded": true
   },
   {
     "id": "harbour",
@@ -29,7 +29,7 @@
     "docNote": "Fictional firm, written for this demo",
     "pdf": "harbour-source.pdf",
     "source": null,
-    "recorded": false
+    "recorded": true
   },
   {
     "id": "novapay",
@@ -45,7 +45,7 @@
     "docNote": "Fictional firm, made for the security test",
     "pdf": "novapay-source.pdf",
     "source": null,
-    "recorded": false
+    "recorded": true
   },
   {
     "id": "openai",

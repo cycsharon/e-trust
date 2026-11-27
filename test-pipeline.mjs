@@ -39,4 +39,14 @@ for (const [id, mode] of [['lumen','ai'],['harbour','keyword'],['novapay','ai'],
     const ex = c.findings['DAT-04']; console.log('  DAT-04 top:', ex.candidates.map(x => x.page + ':' + x.score).join(' '), '|', ex.result.status, ex.result.evidence?.quote.slice(0, 90));
   }
 }
+// recorded Claude answers must re-verify to the same counts as the live run
+for (const id of ['lumen', 'harbour', 'novapay']) {
+  const recorded = JSON.parse(fs.readFileSync(`${id}-ai-answers.json`));
+  const meta = JSON.parse(fs.readFileSync('examples.json')).find(m => m.id === id);
+  const c = { id, docs: [load(id)], log: [], usesAgents: meta.usesAgents };
+  await runPipeline(c, library, { mode: 'replay', recorded, onStep: () => {}, actor: 'test' });
+  const ok = c.run.verified === recorded.stats.verified && c.run.blocked === recorded.stats.blocked && c.run.controls === recorded.stats.controls;
+  console.log(id.padEnd(10), 'replay     ', 'controls', c.run.controls, 'verified', c.run.verified, 'blocked', c.run.blocked, ok ? '| matches live run' : '| MISMATCH');
+  if (!ok) fails++;
+}
 console.log(fails ? `${fails} FAILURES` : 'all checks passed');
