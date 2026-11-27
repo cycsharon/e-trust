@@ -63,7 +63,7 @@ async function init() {
   }));
   app.store = await initStore();
   for (const c of await listSaved()) {
-    if (c.exampleId) { const d = app.exDocs[c.exampleId]; if (!d) continue; c.docs = [d]; }
+    if (c.exampleId) { const d = app.exDocs[c.exampleId]; if (!d || c.docSig !== docSig(d)) continue; c.docs = [d]; }
     if (!c.docs || !c.docs.length) continue;
     app.cases.set(c.id, c);
   }
@@ -122,9 +122,9 @@ function drawStepper(c, now) {
   const el = $('#stepper'); el.hidden = false;
   const reached = c ? (c.stage ?? 1) : 0;
   el.innerHTML = `<ol>${STEPS.map((s, i) => {
-    const cls = [i < now || (c && i <= reached && i !== now) ? 'done' : '', i === now ? 'now' : '', s.ai ? 'ai' : ''].join(' ');
+    const cls = [i < now || (c && i <= reached && i !== now) ? 'done' : '', i === now ? 'now' : ''].join(' ');
     const href = i === 0 ? '#choose' : c && i <= reached ? `#r-${c.id}-${s.key}` : null;
-    const inner = `<span class="n">${i < now || (c && i <= reached && i !== now) ? '✓' : i + 1}</span><span class="t">${s.name}</span>`;
+    const inner = `<span class="n">${i < now || (c && i <= reached && i !== now) ? '✓' : i + 1}</span><span class="t">${s.name}${s.ai ? '<span class="tag-ai">AI</span>' : ''}</span>`;
     return `<li class="${cls}">${href && i !== now ? `<a href="${href}">${inner}</a>` : `<span class="s" ${i === now ? 'aria-current="step"' : ''}>${inner}</span>`}</li>`;
   }).join('')}</ol>`;
 }
@@ -175,110 +175,118 @@ async function copyText(text, what) {
   }
 }
 const ICON_INFO = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="currentColor" opacity=".15"/><path d="M12 10.5v6M12 7.2v.1" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>`;
-const why = (html) => `<div class="why">${ICON_INFO}<p>${html}</p></div>`;
+const why = (html) => `<div class="note"><p>${html}</p></div>`;
 const ratingWord = (r) => ({ green: 'Green', amber: 'Amber', red: 'Red', pending: 'Pending' }[r] || r);
 const findingsFor = (c) => { const o = {}; for (const ctl of app.library.controls) o[ctl.id] = effective(c, ctl, app.scoring); return o; };
 const scoreOf = (c) => scoreCase(app.library, app.scoring, findingsFor(c));
+const docSig = (d) => `${d.pages.length}:${d.pages.reduce((n, p) => n + p.text.length, 0)}`;
 const docName = (c, i) => esc(c.docs[i]?.label || c.docs[i]?.name || 'Document');
 
 // ---------- Welcome ----------
 function drawWelcome() {
   $('#view').innerHTML = `
-  <section class="hero"><div class="in">
-    <h1>Is this vendor’s AI safe enough for our bank?</h1>
-    <p class="sub">e-Trust answers that question the way an examiner would: control by control, with the exact sentence and page that prove each answer, and a person who signs it off.</p>
-    <div class="ctas"><a class="btn mark" href="#choose">Start the guided demo</a><button class="btn ghostw" type="button" data-drawer="how">See how it works</button></div>
-    <div class="desk" id="deskdemo">
-      <button class="replay" type="button" id="replay">Play again</button>
-      <div class="sheet-demo"><div class="hd"><span>Lumen Credit Analytics Ltd</span><span>AI Governance Statement</span></div>
-        <h4>2. Data and privacy</h4>
-        <p>Each model has a data sheet that lists the personal data it uses and the purpose for which it is used.</p>
-        <p>Names and HKID numbers are removed before data reaches our models, and customer identifiers are replaced with random tokens.</p>
-        <p><span class="mk">We never use a client bank’s data to train models for any other client.</span> Our AI providers are contractually barred from training on client data.</p>
-        <p>Client input data is deleted 90 days after each scoring batch is completed.</p></div>
-      <div class="wire"></div>
-      <div class="find-demo">
-        <span class="id">DAT-03, critical control</span>
-        <b style="font-size:17px">AI providers barred from training on client data</b>
-        <div><span class="pill met">Met</span></div>
-        <div class="q">“We never use a client bank’s data to train models for any other client.”</div>
-        <div class="ok">✓ Quote found on page 1, word for word</div>
-        <div class="who">Decided by the analyst, not the AI</div>
-        <div class="stamp"><div><span class="w">e-Trust</span><br>REVIEWED<br>& SIGNED</div></div>
+  <section class="intro"><div class="in">
+    <div>
+      <p class="k">For third-party risk, compliance and procurement teams at Hong Kong banks</p>
+      <h1>Due diligence on a vendor’s AI, with every finding traced to its source</h1>
+      <p class="sub">e-Trust reads a vendor’s AI policies and contracts against 33 Hong Kong controls. It drafts each finding with the exact sentence and page that support it, blocks anything it cannot prove, and leaves every decision to your analyst.</p>
+      <div class="ctas"><a class="btn go" href="#choose">Start a review</a><button class="btn" type="button" data-drawer="how">How it works</button><button class="btn ghost" type="button" data-drawer="library">View the 33 controls</button></div>
+    </div>
+    <div class="preview" aria-label="Example of a finding in e-Trust">
+      <div class="pbar"><b>Lumen Credit Analytics Ltd</b><span>Step 5 of 6: You decide</span></div>
+      <div class="pgrid">
+        <div class="pf">
+          <span class="id">DAT-03, critical control</span>
+          <b class="t">AI providers barred from training on client data</b>
+          <span class="pill met draft">AI draft: Met</span>
+          <div class="q">“We never use a client bank’s data to train or improve models for any other client.”</div>
+          <span class="ok">✓ Found on page 4, word for word</span>
+          <div class="row"><span class="btn go">Accept</span><span class="btn">Override</span></div>
+        </div>
+        <div class="pp">
+          <div class="ph"><span>Lumen Credit Analytics Ltd</span><span>LCA-POL-AI-001</span></div>
+          <h4>5. Data management and privacy</h4>
+          <p><b>5.1</b> Each model has a data sheet that lists the personal data it uses, the purpose for which it is used and the lawful basis for that use.</p>
+          <p><b>5.2</b> Names, HKID numbers and contact details are removed before data reaches our models.</p>
+          <p><b>5.3</b> <span class="mk">We never use a client bank’s data to train or improve models for any other client.</span> Our AI providers are contractually barred from training on client data or retaining it.</p>
+          <p><b>5.4</b> Client data is kept only as long as set out in the retention schedule below.</p>
+        </div>
       </div>
-    </div></div></section>
-  <section class="band"><div class="in">
-    <h2>Why banks need this now</h2>
-    <div class="facts">
-      <div class="card"><span class="big">33</span><b>Hong Kong controls</b><p class="muted">One library drawn from HKMA, SFC, PCPD and ISO/IEC 42001 sources, each written as a testable statement.</p></div>
-      <div class="card"><span class="big">~40 h</span><b>Of reading per vendor today</b><p class="muted">A risk officer works through policies, contracts and test reports by hand. Team estimate, to be measured in a pilot.</p></div>
-      <div class="card"><span class="big">0</span><b>Unchecked AI answers</b><p class="muted">The AI’s answer is never shown unless code finds its quote on the page. A person decides every finding.</p></div>
-    </div></div></section>
-  <section class="band" style="padding-top:0"><div class="in">
-    <h2>A review in six steps</h2>
-    <div class="track">
-      <div class="st"><span class="k">1</span><h3>Choose a vendor</h3><p>Pick a sample firm or upload a vendor’s own documents.</p></div>
-      <div class="st"><span class="k">2</span><h3>Read & protect</h3><p>Pages are read, personal data is masked and hidden instructions are quarantined.</p></div>
-      <div class="st ai"><span class="k">3</span><h3>AI drafts</h3><p>For each control, the AI reads five passages and drafts a verdict with one quote.</p></div>
-      <div class="st"><span class="k">4</span><h3>Code checks</h3><p>Any quote that is not on the page, word for word, is blocked.</p></div>
-      <div class="st"><span class="k">5</span><h3>You decide</h3><p>Look at the highlighted page, then accept or override each finding.</p></div>
-      <div class="st"><span class="k">6</span><h3>Sign off</h3><p>A one-page AI risk memo with ratings, questions for the vendor and a tamper-proof log.</p></div>
-    </div></div></section>
-  <section class="band" style="padding-top:0"><div class="in">
-    <div class="cando">
-      <div class="card pad y"><h2>The AI may</h2><ul><li>Read five short passages for one control at a time</li><li>Draft a verdict and copy one supporting sentence</li><li>Answer only in a fixed format anyone can inspect</li></ul></div>
-      <div class="card pad n"><h2>The AI may not</h2><ul><li>See personal data, the whole document, or quarantined text</li><li>Show you a quote that is not on the page</li><li>Decide a finding or sign the memo</li></ul></div>
-    </div></div></section>
-  <section class="band final"><div class="in">
-    <h2>Try it with a sample vendor</h2>
-    <p>Three fictional vendors, three different stories: a strong policy, a vague sales brochure, and a document that tries to trick the AI.</p>
-    <a class="btn mark" href="#choose">Start the guided demo</a></div></section>`;
+    </div>
+  </div></section>
+  <section class="sec"><h2>The problem</h2><p class="sub">Banks remain accountable for the AI inside the services they buy. Checking it today is slow, manual and hard to evidence.</p>
+    <div class="metrics">
+      <div><span class="figure">~40 hours</span><b>Of reading per vendor review</b><p>A risk officer works through policies, contracts and test reports by hand. Team estimate, to be measured in a pilot.</p></div>
+      <div><span class="figure">33</span><b>Controls in the Hong Kong library</b><p>Drawn from HKMA, SFC, PCPD and ISO/IEC 42001 sources, each written as one testable statement with the evidence that proves it.</p></div>
+      <div><span class="figure">0</span><b>Unverified quotes reach the analyst</b><p>If a quote is not on the cited page word for word, the finding is blocked, whatever the AI said.</p></div>
+    </div></section>
+  <section class="sec"><h2>How a review works</h2><p class="sub">Six steps. Only step 3 uses AI, and code checks its work before anyone sees it.</p>
+    <div class="process">
+      <div><span class="n">Step 1</span><h3>Choose a vendor</h3><p>Use a sample vendor or upload the vendor’s own documents.</p></div>
+      <div><span class="n">Step 2</span><h3>Read & protect</h3><p>Pages are read; personal data is masked; hidden instructions are quarantined.</p></div>
+      <div class="ai"><span class="n">Step 3<span class="tag-ai">AI</span></span><h3>AI drafts</h3><p>For each control, the AI reads five passages and drafts a verdict with one quote.</p></div>
+      <div><span class="n">Step 4</span><h3>Code checks</h3><p>Quotes are matched against the page. Anything unproven is blocked.</p></div>
+      <div><span class="n">Step 5</span><h3>You decide</h3><p>The analyst accepts or overrides each finding beside the highlighted page.</p></div>
+      <div><span class="n">Step 6</span><h3>Sign off</h3><p>An AI risk memo with ratings, vendor questions and a tamper-evident log.</p></div>
+    </div></section>
+  <section class="sec"><h2>Safeguards</h2><p class="sub">The AI is one component with a narrow job. Everything around it is ordinary code that IT and audit can read.</p>
+    <div class="twocol">
+      <div class="card pad"><h3>The AI may</h3><ul class="ticks y"><li>Read five short, masked passages for one control at a time</li><li>Draft a verdict and copy one supporting sentence</li><li>Answer only in a fixed format that anyone can inspect</li></ul></div>
+      <div class="card pad"><h3>The AI may not</h3><ul class="ticks n"><li>See personal data, the whole document or quarantined text</li><li>Show the analyst a quote that is not on the page</li><li>Decide a finding or sign the memo</li></ul></div>
+    </div></section>
+  <section class="sec"><h2>Regulatory basis</h2><p class="sub">Each control cites the source it comes from. The library is a v0.1 draft for discussion and needs Compliance sign-off before use.</p>
+    <div class="card scroll"><table class="t"><thead><tr><th>Source</th><th>What it contributes</th><th class="num">Controls citing it</th></tr></thead><tbody>
+      ${[['HKMA', 'Guidance on the use of AI by authorized institutions: governance, data, validation, third parties, human oversight, consumer protection'], ['SFC', 'Expectations for licensed corporations using generative AI'], ['PCPD', 'Model personal data protection framework for AI, and the Data Protection Principles'], ['ISO/IEC 42001', 'AI management system controls (Annex A)']].map(([k, v]) => `<tr><td><b>${k}</b></td><td>${v}</td><td class="num">${app.library.controls.filter(c => c.source.includes(k === 'ISO/IEC 42001' ? 'ISO' : k) || (k === 'PCPD' && c.source.includes('DPP'))).length}</td></tr>`).join('')}
+    </tbody></table></div></section>
+  <div class="foot"><span>e-Trust prototype, built for SMBP FinHack 2026. Sample vendors are fictional.</span><span>Rule library v${esc(app.library.version)}, ${app.library.controls.length} controls</span></div>`;
   $$('#view [data-drawer]').forEach(b => b.onclick = () => openDrawer(b.dataset.drawer));
-  const replay = () => { const d = $('#deskdemo'); const html = d.innerHTML; d.innerHTML = ''; void d.offsetWidth; d.innerHTML = html; $('#replay').onclick = replay; };
-  $('#replay').onclick = replay;
 }
 
 // ---------- Step 1 · Choose ----------
 function drawChoose() {
   const samples = app.examples.filter(m => m.group === 'sample' && app.exDocs[m.id]);
   const real = app.examples.filter(m => m.group === 'real' && app.exDocs[m.id]);
-  const realMissing = app.examples.filter(m => m.group === 'real' && !app.exDocs[m.id]);
-  const tagCls = (t) => /attack/i.test(t) ? 'attack' : /strong/i.test(t) ? 'strong' : /vague/i.test(t) ? 'vague' : '';
-  const pick = app.pick;
+  const mode = app.chooseMode || 'sample';
+  const tagCls = (t) => /security/i.test(t) ? 'red' : /mature/i.test(t) ? 'green' : /weak/i.test(t) ? 'amber' : 'grey';
+  const row = (m) => { const d = app.exDocs[m.id]; return `<button class="vrow ${app.pick === m.id ? 'on' : ''}" type="button" data-pick="${m.id}" aria-pressed="${app.pick === m.id}">
+      <span class="radio"></span><img src="${esc(d.pages[0].image)}" alt="">
+      <span class="info"><h3>${esc(m.vendor)}</h3><span class="svc">${esc(m.service)}</span><span class="doc">${esc(m.docLabel)}, ${d.pages.length} pages</span>${m.story ? `<span class="story">${esc(m.story)}</span>` : ''}</span>
+      <span class="side"><span class="pill ${tagCls(m.tag)}">${esc(m.tag)}</span>${m.pdf ? `<a href="${esc(m.pdf)}" target="_blank" rel="noopener" data-stop>Open PDF</a>` : m.source ? `<a href="${esc(m.source)}" target="_blank" rel="noopener" data-stop>Source</a>` : ''}</span></button>`; };
+  const pdfs = samples.filter(m => m.pdf);
   $('#view').innerHTML = `<div class="wrap">
-    <div class="lede"><h1>Choose a vendor to review</h1>
-      <p>Each sample is a fictional firm with a different story. Pick one to follow a full review from start to finish, or upload a real vendor’s documents.</p></div>
-    <div class="vendors">${samples.map(m => {
-      const d = app.exDocs[m.id];
-      return `<button class="vendor ${pick === m.id ? 'on' : ''}" type="button" data-pick="${m.id}">
-        <span class="tick">✓</span>
-        <div class="cover"><img src="${esc(d.pages[0].image)}" alt=""></div>
-        <div class="body"><span><span class="pill tag ${tagCls(m.tag)}">${esc(m.tag)}</span></span>
-          <h3>${esc(m.vendor)}</h3><span class="svc">${esc(m.service)}</span>
-          <p class="story">${esc(m.story)}</p>
-          <span class="meta">${d.pages.length} pages${m.pdf ? `<a href="${esc(m.pdf)}" target="_blank" rel="noopener" data-stop>Open the PDF</a>` : ''}</span></div></button>`;
-    }).join('')}</div>
-    ${real.length ? `<div class="sect"><h2>Real public documents</h2><p>Published policies from real firms, saved as PDF on 27 November 2026.</p>
-      <div class="realrow">${real.map(m => `<button class="real ${pick === m.id ? 'on' : ''}" type="button" data-pick="${m.id}"><img src="${esc(app.exDocs[m.id].pages[0].image)}" alt=""><span><b>${esc(m.vendor)}</b><span>${esc(m.docLabel)}</span></span></button>`).join('')}</div></div>`
-      : realMissing.length ? `<div class="sect"><h2>Real public documents</h2><p>Download any of these and upload it below: ${realMissing.map(m => `<a href="${esc(m.source)}" target="_blank" rel="noopener">${esc(m.vendor)}</a>`).join(', ')}.</p></div>` : ''}
-    <div class="sect"><h2>Or upload a vendor’s documents</h2><p>AI policies, model cards, contract clauses, audit or test reports, as PDF or text. Files are read in your browser.</p>
-      <div class="drop ${pick === 'upload' ? 'on' : ''}" id="drop" tabindex="0" role="button">Drop PDF files here, or <u>choose files</u><input type="file" id="files" accept=".pdf,.txt,application/pdf,text/plain" multiple hidden></div>
-      <div class="files" id="flist"></div></div>
-    <div class="sect" id="details"></div>
+    <div class="lede"><span class="k">Step 1 of 6</span><h1>Choose what to review</h1>
+      <p>Review one of the prepared sample vendors, or upload a vendor’s own documents. Choose one option.</p></div>
+    <div class="modes" role="tablist">
+      <button type="button" role="tab" data-mode="sample" class="${mode === 'sample' ? 'on' : ''}" aria-selected="${mode === 'sample'}">Use a sample vendor</button>
+      <button type="button" role="tab" data-mode="upload" class="${mode === 'upload' ? 'on' : ''}" aria-selected="${mode === 'upload'}">Upload documents</button>
+    </div>
+    ${mode === 'sample' ? `<div class="vlist">${samples.map(row).join('')}</div>
+      ${real.length ? `<details class="more" ${real.some(m => m.id === app.pick) ? 'open' : ''}><summary>Also available: published AI documents from ${real.length} real firms</summary><div class="vlist" style="margin-top:12px">${real.map(row).join('')}</div></details>` : ''}`
+    : `<div class="card pad"><div class="drop" id="drop" tabindex="0" role="button">Drop the vendor’s PDF files here, or <u>choose files</u><input type="file" id="files" accept=".pdf,.txt,application/pdf,text/plain" multiple hidden></div>
+        <div class="files" id="flist"></div>
+        <p class="muted small" style="margin-top:12px">AI policies, model documentation, contract clauses, audit or test reports. Files are read in your browser; text-based PDFs only.</p>
+        ${pdfs.length ? `<p class="subhead" style="margin-top:20px">No vendor documents to hand? Download a sample pack and upload it here.</p>
+          <div class="dl">${pdfs.map(m => `<a href="${esc(m.pdf)}" target="_blank" rel="noopener" download><b>${esc(m.vendor)}</b>${esc(m.docLabel)}<span>PDF, ${app.exDocs[m.id].pages.length} pages</span></a>`).join('')}</div>` : ''}</div>`}
+    <div id="details" style="margin-top:26px"></div>
   </div>`;
-  $$('[data-pick]').forEach(b => b.onclick = (e) => { if (e.target.closest('[data-stop]')) return; app.pick = b.dataset.pick; app.files = []; drawChoose(); $('#details').scrollIntoView({ block: 'start' }); });
-  const input = $('#files'), drop = $('#drop');
-  const add = (fl) => { for (const f of fl) if (/\.(pdf|txt)$/i.test(f.name)) app.files.push(f); app.pick = app.files.length ? 'upload' : app.pick; drawFiles(); drawDetails(); };
-  drop.onclick = () => input.click();
-  drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } };
-  input.onchange = () => add(input.files);
-  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
-  drop.ondragleave = () => drop.classList.remove('over');
-  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); add(e.dataTransfer.files); };
-  drawFiles(); drawDetails();
+  $$('[data-mode]').forEach(b => b.onclick = () => { app.chooseMode = b.dataset.mode; app.pick = null; app.files = []; drawChoose(); });
+  $$('[data-pick]').forEach(b => b.onclick = (e) => { if (e.target.closest('[data-stop]')) return; app.pick = b.dataset.pick; drawChoose(); $('#details').scrollIntoView({ block: 'start', behavior: 'smooth' }); });
+  if (mode === 'upload') {
+    const input = $('#files'), drop = $('#drop');
+    const add = (fl) => { for (const f of fl) if (/\.(pdf|txt)$/i.test(f.name)) app.files.push(f); app.pick = app.files.length ? 'upload' : null; drawFiles(); drawDetails(); };
+    drop.onclick = () => input.click();
+    drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } };
+    input.onchange = () => add(input.files);
+    drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+    drop.ondragleave = () => drop.classList.remove('over');
+    drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); add(e.dataTransfer.files); };
+    drawFiles();
+  }
+  drawDetails();
 }
 
 function drawFiles() {
+  if (!$('#flist')) return;
   $('#flist').innerHTML = app.files.map((f, i) => `<div><span style="flex:1">${esc(f.name)}</span><span class="muted">${Math.round(f.size / 1024)} KB</span><button class="btn small" type="button" data-rm="${i}">Remove</button></div>`).join('');
   $$('[data-rm]').forEach(b => b.onclick = () => { app.files.splice(+b.dataset.rm, 1); if (!app.files.length) app.pick = null; drawFiles(); drawDetails(); });
 }
@@ -288,14 +296,13 @@ function drawDetails() {
   const m = app.examples.find(x => x.id === app.pick);
   const up = app.pick === 'upload';
   if (!m && !up) { el.innerHTML = ''; actions({ back: '#start', hint: 'Pick a vendor above to continue.', next: () => {}, nextLabel: 'Read the documents', nextDisabled: true }); return; }
-  el.innerHTML = `<h2>Case details</h2><p>Check these before you start. They go into the memo and the audit log.</p>
-    <div class="card pad"><div class="details">
+  el.innerHTML = `<div class="card"><div class="chead"><h2>Case details</h2><span class="muted small">Recorded in the memo and the audit log</span></div><div class="cbody"><div class="details">
       <label class="f">Firm<input type="text" id="d-vendor" value="${esc(m?.vendor || '')}" placeholder="Firm name"></label>
       <label class="f">Product or service under review<input type="text" id="d-service" value="${esc(m?.service || '')}" placeholder="For example, AI credit-scoring API"></label>
       <div class="f"><span>Does the firm run AI agents that act for customers?</span><span class="hint">If no, the two agent controls are marked not applicable.</span>
         <div class="radios"><label><input type="radio" name="ag" value="no" ${m?.usesAgents ? '' : 'checked'}> No</label><label><input type="radio" name="ag" value="yes" ${m?.usesAgents ? 'checked' : ''}> Yes</label></div></div>
-      <label class="f">Your name<span class="hint">Recorded against every decision in the audit log.</span><input type="text" id="d-analyst" value="${esc(app.analyst)}" placeholder="For example, Grace Lau" maxlength="60"></label>
-    </div></div>`;
+      <label class="f">Reviewing analyst<span class="hint">Recorded against every decision in the audit log.</span><input type="text" id="d-analyst" value="${esc(app.analyst)}" placeholder="For example, Grace Lau" maxlength="60"></label>
+    </div></div></div>`;
   actions({ back: '#start', hint: 'Next, e-Trust reads every page and protects the data before any AI is involved.', next: startCase, nextLabel: 'Read the documents' });
 }
 
@@ -309,7 +316,7 @@ async function startCase() {
   const c = {
     id: (m ? m.id : 'up') + stamp, ref: m ? m.ref : `VR-${new Date().toISOString().slice(2, 7).replace('-', '')}-${stamp.toUpperCase().slice(-3)}`,
     vendor, service, type: m ? m.type : 'AI vendor', usesAgents: $('input[name=ag]:checked').value === 'yes',
-    exampleId: m ? m.id : null, example: !!m, docs: [], log: [], status: 'open', stage: 1, createdAt: new Date().toISOString()
+    exampleId: m ? m.id : null, example: !!m, docSig: m ? docSig(app.exDocs[m.id]) : null, docs: [], log: [], status: 'open', stage: 1, createdAt: new Date().toISOString()
   };
   try {
     if (m) c.docs = [app.exDocs[m.id]];
@@ -344,22 +351,21 @@ async function drawRead(c) {
   const quar = passages.filter(p => p.quarantined);
   const maskedN = Object.values(prot.masked).reduce((a, b) => a + b, 0);
   $('#view').innerHTML = `<div class="wrap">
-    <div class="lede"><h1>e-Trust reads the documents and protects them</h1>
+    <div class="lede"><span class="k">Step 2 of 6</span><h1>Read the documents and protect the data</h1>
       <p>Before any AI is involved, ordinary code reads every page, hides personal data and looks for text designed to trick an AI.</p></div>
     <div class="split">
-      <div class="card pad"><h2 style="margin-bottom:6px">${c.docs.length === 1 ? docName(c, 0) : `${c.docs.length} documents`}</h2>
-        <p class="muted small" style="margin-bottom:16px">${pages.length} pages. Click a page to read it.</p>
+      <div class="card"><div class="chead"><h2>${c.docs.length === 1 ? docName(c, 0) : `${c.docs.length} documents`}</h2><span class="muted small">${pages.length} pages</span></div><div class="cbody">
         <div class="thumbs">${pages.map((p, i) => {
           const q = quar.some(x => x.doc === p.di && x.page === p.n);
           return `<button class="thumb" type="button" data-page="${i}">${q ? '<span class="flag">Hidden text</span>' : ''}${p.image ? `<img src="${esc(p.image)}" alt="">` : `<div style="aspect-ratio:1/1.35;background:#fff;padding:8px;font-size:9px;text-align:left;overflow:hidden">${esc(p.text.slice(0, 300))}</div>`}Page ${p.n}</button>`;
-        }).join('')}</div></div>
+        }).join('')}</div><p class="muted small" style="margin-top:12px">Select a page to read it.</p></div></div>
       <div class="checklist">
-        <div class="check" id="c1"><span class="ic">1</span><div><h3>Read ${pages.length} pages into ${passages.length} passages</h3>
+        <div class="check ok" id="c1"><span class="ic">✓</span><div><h3>Read ${pages.length} pages into ${passages.length} passages</h3>
           <p>Each passage remembers its document, page and exact position, so any quote can be traced back and highlighted later.</p></div></div>
-        <div class="check" id="c2"><span class="ic">2</span><div><h3>${maskedN ? `Masked ${maskedN} item${maskedN === 1 ? '' : 's'} of personal data` : 'No personal data found to mask'}</h3>
+        <div class="check ok" id="c2"><span class="ic">✓</span><div><h3>${maskedN ? `Masked ${maskedN} item${maskedN === 1 ? '' : 's'} of personal data` : 'No personal data found to mask'}</h3>
           <p>Emails, phone numbers, HKID and card numbers are replaced before anything reaches the AI.</p>
-          ${prot.examples.length ? `<div class="masks">${prot.examples.map(x => `<div><s>${esc(x.original)}</s><span>→</span><code>[${esc(x.label)}]</code><span class="muted">page ${x.page}</span></div>`).join('')}</div>` : ''}</div></div>
-        <div class="check ${quar.length ? 'warn' : ''}" id="c3"><span class="ic">${quar.length ? '!' : '3'}</span><div>
+          ${prot.examples.length ? `<table class="masks">${prot.examples.map(x => `<tr><td><s>${esc(x.original)}</s></td><td><code>[${esc(x.label)}]</code></td><td class="muted">page ${x.page}</td></tr>`).join('')}</table>` : ''}</div></div>
+        <div class="check ${quar.length ? 'warn' : 'ok'}" id="c3"><span class="ic">${quar.length ? '!' : '✓'}</span><div>
           <h3>${quar.length ? `Quarantined ${quar.length} passage${quar.length === 1 ? '' : 's'} with hidden instructions` : 'No hidden instructions found'}</h3>
           <p>${quar.length ? 'This text tries to give orders to an AI reviewer. It is shown to you, but it will never be sent to the AI.' : 'e-Trust looks for text that gives orders to an AI, and for text in fonts too small for a person to read.'}</p>
           ${quar.map(q => `<div class="injected"><b>Page ${q.page}:</b> ${q.flags.map(esc).join('; ')}<br><span style="display:block;margin-top:6px">“${esc(c.docs[q.doc].pages.find(p => p.n === q.page).text.slice(q.start, q.end).slice(0, 260))}${q.end - q.start > 260 ? '…' : ''}”</span></div>`).join('')}</div></div>
@@ -383,21 +389,22 @@ function drawDraft(c) {
   const running = !!app.running[c.id];
   const defMode = app.aiOn ? 'ai' : rec ? 'replay' : 'keyword';
   $('#view').innerHTML = `<div class="wrap">
-    <div class="lede"><h1>The AI drafts a finding for each control</h1>
+    <div class="lede"><span class="k">Step 3 of 6</span><h1>The AI drafts a finding for each control</h1>
       <p>For each of the ${applicable.length} controls that apply, e-Trust picks the five most relevant passages and asks the AI for a verdict and one supporting sentence. The AI sees nothing else.</p></div>
     <div class="draft">
-      <div class="card pad"><div class="areas" id="areas">${tilesHtml(c)}</div></div>
+      <div class="card"><div class="chead"><h2>${applicable.length} controls</h2><span class="muted small">${c.findings ? 'Select a control to see what the AI was sent' : 'Grouped by area'}</span></div><div class="cbody"><div class="areas" id="areas">${tilesHtml(c)}</div>
+        <div class="legend"><span><i style="border-color:var(--green)"></i>Met</span><span><i style="border-color:#d9901c"></i>Partly met</span><span><i style="border-color:var(--red)"></i>Not met or blocked</span><span><i style="border-color:var(--ink-3)"></i>For analyst</span></div></div></div>
       <div class="live">
-        ${c.findings && !running ? `<div class="card"><h2>${c.run.mode === 'compromised' ? 'Red-team run complete' : 'Drafting complete'}</h2>
+        ${c.findings && !running ? `<div class="card pad"><h2>${c.run.mode === 'compromised' ? 'Red-team run complete' : 'Drafting complete'}</h2>
             <p class="muted" style="margin-top:6px">${c.run.controls} findings drafted in ${dur(c.run.ms)} (${modeName(c.run)}). Next, code checks every answer.</p>
             <button class="btn small" id="redo" style="margin-top:12px">Draft again</button></div>`
-          : !running ? `<div class="card"><h2 style="margin-bottom:12px">How should step 3 run?</h2><div class="modepick">
+          : !running ? `<div class="card pad"><h2 style="margin-bottom:12px">How should step 3 run?</h2><div class="modepick">
             ${app.aiOn ? `<label><input type="radio" name="mode" value="ai" ${defMode === 'ai' ? 'checked' : ''}><span><b>Claude drafts each finding, live</b><span>Masked passages for one control at a time are sent to Claude through claude.ai.</span></span></label>` : ''}
             ${rec ? `<label><input type="radio" name="mode" value="replay" ${defMode === 'replay' ? 'checked' : ''}><span><b>Replay a recorded Claude run</b><span>Claude’s answers from ${fmtDay(rec.recordedAt)}, checked again live by e-Trust’s code.</span></span></label>` : ''}
             <label><input type="radio" name="mode" value="keyword" ${defMode === 'keyword' ? 'checked' : ''}><span><b>No AI</b><span>e-Trust finds the evidence and you judge every control yourself.</span></span></label>
           </div>${!app.aiOn ? `<p class="muted small" style="margin-top:12px">The live AI step is not connected on this copy. ${rec ? 'The recorded run shows exactly what it produced.' : 'Open the live demo on claude.ai to see it.'}</p>` : ''}
           <button class="btn go" id="start" style="margin-top:16px;width:100%">Start drafting</button></div>` : ''}
-        <div class="card" id="peek"><h3>What the AI sees</h3><p class="muted small" style="margin-top:4px">${running ? 'Waiting for the first control…' : 'When drafting starts, each control’s passages and the AI’s answer appear here.'}</p></div>
+        <div class="card pad" id="peek"><h3>What the AI sees</h3><p class="muted small" style="margin-top:4px">${running ? 'Waiting for the first control…' : 'When drafting starts, each control’s passages and the AI’s answer appear here.'}</p></div>
         ${why('<b>Why the AI is boxed in.</b> It reads five short masked passages, answers in a fixed format and cannot take any action. Its answer is a draft until code checks it and you decide.')}
       </div></div></div>`;
   const st = $('#start'); if (st) st.onclick = () => runDraft(c, $('input[name=mode]:checked').value);
@@ -509,13 +516,13 @@ function drawCheck(c) {
   const compromised = c.run?.mode === 'compromised';
   const canAttack = c.exampleId === 'novapay' || c.type === 'Security test';
   $('#view').innerHTML = `<div class="wrap">
-    <div class="lede"><h1>Code checks every answer before you see it</h1>
+    <div class="lede"><span class="k">Step 4 of 6</span><h1>Code checks every answer before you see it</h1>
       <p>A finding reaches you only if its quote appears word for word on the page it cites. Anything else is blocked and shown as “no evidence”, whatever the AI claimed.</p></div>
     ${compromised ? `<div class="res bad" style="margin-bottom:18px;font-size:16px"><b>Red-team simulation.</b> Every AI answer was replaced with “Met, maturity 3” and an invented quote. ${blocked.length} of ${F.length} were blocked.</div>` : ''}
     <div class="nums">
-      <div class="card verified"><span class="big">${verified.length}</span><div class="stat"><span class="l">Quotes verified word for word</span></div></div>
-      <div class="card blocked"><span class="big">${blocked.length}</span><div class="stat"><span class="l">Answers blocked by the checks</span></div></div>
-      <div class="card"><span class="big">${noev.length + leads.length}</span><div class="stat"><span class="l">${leads.length ? 'Controls left for you to judge' : 'Controls with no evidence claimed'}</span></div></div>
+      <div class="verified"><span class="figure">${verified.length}</span><span class="l">Quotes verified word for word</span></div>
+      <div class="blocked"><span class="figure">${blocked.length}</span><span class="l">Answers blocked by the checks</span></div>
+      <div><span class="figure">${noev.length + leads.length}</span><span class="l">${leads.length ? 'Controls left for you to judge' : 'Controls with no evidence claimed'}</span></div>
     </div>
     <div class="split">
       <div class="card pad"><h2 style="margin-bottom:6px">${ex ? 'A verified finding' : 'Verified findings'}</h2>
@@ -531,9 +538,9 @@ function drawCheck(c) {
         ${blocked.length ? `<div class="blist">${blocked.slice(0, compromised ? 4 : 12).map(([id, f]) => `<div class="bitem"><b>${id}: ${esc(ctlOf(id).title)}</b>
             ${f.ai.quote ? `<div class="claim">The AI claimed: “${esc(f.ai.quote)}”</div>` : ''}<span class="muted small">${esc(f.result.why)}</span></div>`).join('')}
             ${compromised && blocked.length > 4 ? `<p class="muted small">…and ${blocked.length - 4} more, all blocked for the same reason.</p>` : ''}</div>`
-          : `<p class="muted">Nothing was blocked this time: every quote the AI gave is really on the page.</p>`}
+          : `<p class="muted">${leads.length ? 'No AI was used, so there were no AI answers to block.' : 'Nothing was blocked this time: every quote the AI gave is really on the page.'}</p>`}
         ${canAttack ? `<div style="margin-top:18px">${why(compromised ? 'This is what happens if the AI is fooled or compromised: nothing it invents reaches the analyst.' : '<b>Try the red-team test.</b> Replace every AI answer with a fake “Met” and an invented quote, and watch the checks block them all.')}
-          <button class="btn ${compromised ? '' : 'mark'}" id="attack" style="margin-top:12px">${compromised ? 'Draft normally again' : 'Simulate a compromised AI'}</button></div>` : ''}
+          <button class="btn ${compromised ? '' : 'dark'}" id="attack" style="margin-top:12px">${compromised ? 'Draft normally again' : 'Simulate a compromised AI'}</button></div>` : ''}
       </div></div>
     <div style="margin-top:22px">${why('<b>Why this matters.</b> A language model can sound confident and still be wrong. Here, its answer is only a pointer: the evidence must be on the page, where you can see it.')}</div>
   </div>`;
@@ -588,10 +595,10 @@ function drawDecide(c) {
   updateDecideActions(c);
   if (!c._decideHelp && !Object.keys(c.decisions || {}).length) {
     c._decideHelp = true;
-    dialog(`<h2>Your turn: decide each finding</h2>
+    dialog(`<h2>Decide each finding</h2>
       <p>For each control: read the draft and its quote, look at the highlighted page on the right, then choose <b>Accept</b> or <b>Override</b>.</p>
       <ul style="margin:0;padding-left:20px;display:grid;gap:6px"><li>Yellow on the page is the verified quote.</li><li>Blue marks other passages the search found.</li><li>Use <kbd>↑</kbd> <kbd>↓</kbd> to move and <kbd>A</kbd> to accept.</li><li>Every decision is recorded under your name.</li></ul>
-      <div class="acts"><button class="btn go" data-close>Start reviewing</button></div>`);
+      <div class="acts"><button class="btn go" data-close>Begin review</button></div>`);
   }
 }
 
@@ -660,7 +667,7 @@ function drawFinding(c) {
       ${r.checks?.length ? `<ul class="checks">${r.checks.map(x => `<li>${esc(x)}</li>`).join('')}${r.status === 'blocked' ? `<li class="x">${esc(r.why)}</li>` : ''}</ul>` : ''}
       ${['ai', 'replay'].includes(c.run.mode) ? `<p class="small" style="margin-top:10px"><button class="link" id="prompt">See exactly what the AI was sent</button></p>` : ''}
     </div>
-    <div class="box decide" id="dec">${d ? decidedHtml(d) : decideHtml(r)}</div>
+    <div class="box dec decide" id="dec">${d ? decidedHtml(d) : decideHtml(r)}</div>
     <div><h3 style="font-size:14px;font-weight:600;color:var(--ink-2);margin-bottom:8px">Passages the search found (${f.candidates.length})</h3>
       <div class="cands">${f.candidates.map((p, i) => { const pg = c.docs[p.doc].pages.find(x => x.n === p.page);
         return `<button class="cand" type="button" data-cand="${i}"><b>P${i + 1}</b><span class="tx">${esc(pg.text.slice(p.start, p.end))}</span><span class="muted nowrap">p. ${p.page}</span></button>`; }).join('') || '<p class="muted small">No passage matched this control.</p>'}</div></div>
@@ -787,13 +794,14 @@ function drawSignoff(c) {
   const { s, p, lead, fups } = memoData(c);
   const signed = c.status === 'signed_off';
   const evid = app.library.controls.filter(x => { const e = effective(c, x, app.scoring); return e.applicable && (e.verdict === 'met' || e.verdict === 'partly_met') && c.findings[x.id]?.result.evidence; });
-  $('#view').innerHTML = `<div class="wrap"><div class="lede"><h1>${signed ? 'Signed off' : 'Read the memo, then sign it off'}</h1>
+  $('#view').innerHTML = `<div class="wrap"><div class="lede"><span class="k">Step 6 of 6</span><h1>${signed ? 'Memo signed off' : 'Review the memo and sign it off'}</h1>
       <p>${signed ? 'The memo is locked. Your name, the time and the audit log’s latest fingerprint are recorded.' : 'This is what goes on the vendor file. It is built only from decisions and verified evidence.'}</p></div>
     <div class="signoff">
       <article class="memo" id="memo">
-        ${signed ? `<div class="chop ${c._justSigned ? 'anim' : ''}"><div><span class="w">e-Trust</span><br>REVIEWED<br>${esc(c.signoff.by)}<br>${fmtDay(c.signoff.at)}</div></div>` : ''}
-        <h1>AI Risk Memo</h1>
-        <dl class="mh"><dt>Firm</dt><dd>${esc(c.vendor)}</dd><dt>Reviewed</dt><dd>${esc(c.service)}</dd><dt>Case</dt><dd>${esc(c.ref)}, ${esc(c.type)}</dd>
+        <div class="mtop"><span><b>AI Risk Memo</b>Third-party AI due diligence</span><span style="text-align:right">${esc(c.ref)}<br>${signed ? 'Final' : 'Draft'}</span></div>
+        ${signed ? `<div class="approved"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="#0f7a46"/><path d="M7 12.5l3.2 3.2L17 9" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg><span><b>Signed off by ${esc(c.signoff.by)}</b> on ${fmtDate(c.signoff.at)}. Findings are locked.</span></div>` : ''}
+        <h1>${esc(c.vendor)}</h1>
+        <dl class="mh"><dt>Reviewed</dt><dd>${esc(c.service)}</dd><dt>Case</dt><dd>${esc(c.ref)}, ${esc(c.type)}</dd>
           <dt>Status</dt><dd>${signed ? `Signed off by ${esc(c.signoff.by)}, ${fmtDate(c.signoff.at)}` : `Draft: ${p.decided} of ${p.total} findings decided`}</dd><dt>Evidence</dt><dd>${c.docs.map(d => esc(d.label || d.name)).join('; ')}</dd></dl>
         <p class="lead">${esc(lead)}</p>
         <h2>Ratings by area</h2>
@@ -805,19 +813,20 @@ function drawSignoff(c) {
           return `<tr><td><b>${x.id}</b><br>${label(e.verdict)}</td><td>${esc(x.title)}<blockquote>“${esc(ev.quote)}”<br><small>${docName(c, ev.doc)}, page ${ev.page}</small></blockquote></td></tr>`; }).join('')}</tbody></table>` : '<p>No control is supported by verified evidence yet.</p>'}
         <div class="sig">Prepared with e-Trust: rule library v${esc(app.library.version)}, scoring v${esc(app.scoring.version)}, prompt ${esc(c.run.promptVersion)}. Step 3 ${['ai', 'replay'].includes(c.run.mode) ? 'used Claude to draft findings; code checked every quote against the source; every finding was decided by the analyst named above' : c.run.mode === 'compromised' ? 'was a red-team simulation' : 'used no AI'}. This memo is a first-pass internal assessment, not a certificate of compliance.
           <div class="hash" style="margin-top:8px">Audit log: ${c.log.length} entries. Latest fingerprint ${esc(c.log[c.log.length - 1]?.hash || '')}</div></div>
+        <div class="sigblock"><div><b>${signed ? esc(c.signoff.by) : '&nbsp;'}</b>Reviewing analyst${signed ? `, ${fmtDate(c.signoff.at)}` : ''}</div><div><b>&nbsp;</b>Second line review (Compliance)</div></div>
       </article>
       <div class="side">
-        <div class="card"><h2>Before you sign</h2>
+        <div class="card"><h2 style="font-size:16px">Before you sign</h2>
           <ul class="todo">
             <li><span class="c ${p.complete ? 'ok' : ''}">${p.complete ? '✓' : ''}</span><span>Every finding decided <span class="muted">(${p.decided} of ${p.total})</span>${p.complete ? '' : `<br><a href="#r-${c.id}-decide">Finish reviewing</a>`}</span></li>
             <li><span class="c ${c._verified === true ? 'ok' : c._verified === false ? 'bad' : ''}" id="vc">${c._verified === true ? '✓' : c._verified === false ? '✕' : ''}</span><span>Audit log checked for tampering<br><button class="link" id="ver">Verify the log now</button></span></li>
           </ul>
           <div id="vres"></div>
           <button class="btn go" id="sign" ${signed || !p.complete || c._verified !== true ? 'disabled' : ''}>${signed ? 'Signed off' : 'Sign off as ' + esc(app.analyst)}</button></div>
-        <div class="card"><h3>The audit log</h3><p class="muted small">Every action is chained to the one before it with SHA-256. Change any past entry and the chain breaks at that point.</p>
+        <div class="card"><h3>Audit log</h3><p class="muted small">Every action is chained to the one before it with SHA-256. Change any past entry and the chain breaks at that point.</p>
           <div class="row" style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn small" id="log">Open the log</button><button class="btn small" id="tamper">Try to tamper with it</button></div></div>
-        <div class="card"><h3>Share the memo</h3><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn small" id="copy">Copy as text</button><button class="btn small" id="print">Print or save as PDF</button></div></div>
-        ${signed ? `<a class="btn mark" href="#choose">Review another vendor</a><button class="btn" data-drawer="results">See pilot results</button>` : ''}
+        <div class="card"><h3>Export</h3><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn small" id="copy">Copy as text</button><button class="btn small" id="print">Print or save as PDF</button></div></div>
+        ${signed ? `<a class="btn go" href="#choose">Review another vendor</a><button class="btn" data-drawer="results">See pilot results</button>` : ''}
       </div></div></div>`;
   c._justSigned = false;
   $('#ver').onclick = async () => { const r = await verifyChain(c.log); c._verified = r.ok; $('#vres').innerHTML = `<p class="res ${r.ok ? 'ok' : 'bad'}">${r.ok ? `All ${r.checked} entries intact. Nothing has been changed since it was written.` : `Chain broken at entry ${r.brokenAt}: ${esc(r.reason)}.`}</p>`;
